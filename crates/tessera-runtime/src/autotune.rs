@@ -111,16 +111,19 @@ impl Autotuner {
             let d_b = gpu.alloc(b_bytes)?;
             let d_c = gpu.alloc(c_bytes)?;
 
-            let grid = if cfg.use_tensor_cores {
-                ((n as u32) / 16, (m as u32) / 16, 1u32)
+            let (grid, block) = if cfg.use_tensor_cores {
+                if cfg.block_m >= 128 && cfg.block_n >= 128 {
+                    ((((n as u32) + 127) / 128, ((m as u32) + 127) / 128, 1u32), (256u32, 1u32, 1u32))
+                } else if cfg.block_m >= 64 && cfg.block_n >= 64 {
+                    ((((n as u32) + 63) / 64, ((m as u32) + 63) / 64, 1u32), (128u32, 1u32, 1u32))
+                } else {
+                    (((n as u32) / 16, (m as u32) / 16, 1u32), (32u32, 1u32, 1u32))
+                }
             } else {
-                (((n as u32) + 15) / 16, ((m as u32) + 15) / 16, 1u32)
-            };
-
-            let block = if cfg.use_tensor_cores {
-                (32u32, 1u32, 1u32)
-            } else {
-                (16u32, 16u32, 1u32)
+                (
+                    (((n as u32) + 15) / 16, ((m as u32) + 15) / 16, 1u32),
+                    (16u32, 16u32, 1u32),
+                )
             };
 
             let mut p_a = d_a.dptr;

@@ -261,6 +261,9 @@ impl PtxGenerator {
     }
 
     pub fn emit_async_tensor_core_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        if config.block_m >= 64 && config.block_n >= 64 {
+            return self.emit_multiwarp_async_gemm(kernel_name, config);
+        }
         let mut ptx = String::with_capacity(6144);
         ptx.push_str(".version 8.0\n");
         ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
@@ -365,6 +368,301 @@ impl PtxGenerator {
         ptx.push_str("}\n");
 
         ptx
+    }
+
+    /// Multi-warp (`64x64` 4-warp / `128x128` 8-warp) cp.async + XOR-swizzled SMEM + ldmatrix + mma.m16n8k16 kernel.
+    pub fn emit_multiwarp_async_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        let is_128 = config.block_m >= 128 && config.block_n >= 128;
+        let bm: u32 = if is_128 { 128 } else { 64 };
+        let bn: u32 = if is_128 { 128 } else { 64 };
+        let num_threads: u32 = if is_128 { 256 } else { 128 };
+        let warp_m_tiles: u32 = 2; // 2 * 16 = 32 rows per warp
+        let warp_n_tiles: u32 = if is_128 { 4 } else { 2 }; // 64 or 32 cols per warp
+        let n_halves: u32 = warp_n_tiles * 2; // m16n8k16 uses N=8 halves
+
+        let a_stage_bytes = bm * 32;
+        let b_stage_bytes = bn * 32;
+        let stage_bytes = a_stage_bytes + b_stage_bytes;
+        let total_smem = stage_bytes * 2;
+
+        let mut ptx = String::with_capacity(16384);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_a,\n");
+        ptx.push_str("    .param .u64 param_b,\n");
+        ptx.push_str("    .param .u64 param_c,\n");
+        ptx.push_str("    .param .u32 param_m,\n");
+        ptx.push_str("    .param .u32 param_n,\n");
+        ptx.push_str("    .param .u32 param_k\n");
+        ptx.push_str(")\n");
+        ptx.push_str(&format!(".maxntid {}, 1, 1\n", num_threads));
+        ptx.push_str("{\n");
+        ptx.push_str(&format!("    .shared .align 16 .b8 smem[{}];\n\n", total_smem));
+
+        let num_acc = warp_m_tiles * n_halves * 4;
+        ptx.push_str("    .reg .b32 %a<16>;\n");
+        ptx.push_str("    .reg .b32 %b<16>;\n");
+        ptx.push_str(&format!("    .reg .f32 %c<{}>;\n", num_acc));
+        ptx.push_str("    .reg .pred %p<12>;\n");
+        ptx.push_str("    .reg .b32 %r<64>;\n");
+        ptx.push_str("    .reg .b64 %rd<32>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_a];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_b];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_c];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_m];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_n];\n");
+        ptx.push_str("    ld.param.u32 %r3,  [param_k];\n\n");
+
+        for i in 0..num_acc {
+            ptx.push_str(&format!("    mov.f32 %c{}, 0f00000000;\n", i));
+        }
+        ptx.push('\n');
+
+        ptx.push_str("    mov.u32 %r6, %ctaid.y;\n");
+        ptx.push_str(&format!("    mul.lo.u32 %r4, %r6, {};\n", bm));
+        ptx.push_str("    mov.u32 %r7, %ctaid.x;\n");
+        ptx.push_str(&format!("    mul.lo.u32 %r5, %r7, {};\n", bn));
+
+        ptx.push_str("    mov.u32 %r10, %tid.x;\n");
+        ptx.push_str("    shr.u32 %r11, %r10, 5;\n");
+        ptx.push_str("    and.b32 %r12, %r10, 31;\n");
+        ptx.push_str("    shr.u32 %r13, %r11, 1;\n");
+        ptx.push_str("    shl.b32 %r13, %r13, 5;\n");
+        ptx.push_str("    and.b32 %r14, %r11, 1;\n");
+        ptx.push_str(&format!(
+            "    mul.lo.u32 %r14, %r14, {};\n",
+            if is_128 { 64 } else { 32 }
+        ));
+
+        ptx.push_str("    mov.u32 %r16, smem;\n");
+        ptx.push_str("    mov.u64 %rd11, smem;\n");
+        ptx.push_str("    cvta.shared.u64 %rd10, %rd11;\n\n");
+
+        ptx.push_str("    mov.u32 %r8, 0;\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r8, %r3;\n");
+        ptx.push_str("    @%p1 bra $mw_done;\n\n");
+
+        ptx.push_str("    mov.u32 %r17, 0;\n");
+        Self::emit_mw_cp_async_stage(
+            &mut ptx,
+            "%r8",
+            "%r17",
+            bm,
+            bn,
+            num_threads,
+            a_stage_bytes,
+            stage_bytes,
+        );
+        ptx.push_str("    cp.async.commit_group;\n\n");
+
+        ptx.push_str("$mw_loop:\n");
+        ptx.push_str("    add.u32 %r18, %r8, 16;\n");
+        ptx.push_str("    setp.lt.u32 %p2, %r18, %r3;\n");
+        ptx.push_str("    @!%p2 bra $mw_last_wait;\n\n");
+
+        ptx.push_str("    xor.b32 %r19, %r17, 1;\n");
+        Self::emit_mw_cp_async_stage(
+            &mut ptx,
+            "%r18",
+            "%r19",
+            bm,
+            bn,
+            num_threads,
+            a_stage_bytes,
+            stage_bytes,
+        );
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    cp.async.wait_group 1;\n");
+        ptx.push_str("    bra $mw_compute;\n\n");
+
+        ptx.push_str("$mw_last_wait:\n");
+        ptx.push_str("    cp.async.wait_group 0;\n\n");
+
+        ptx.push_str("$mw_compute:\n");
+        ptx.push_str("    bar.sync 0;\n");
+        ptx.push_str(&format!("    mul.lo.u32 %r20, %r17, {};\n", stage_bytes));
+        ptx.push_str("    cvt.u64.u32 %rd12, %r20;\n");
+        ptx.push_str("    add.u64 %rd13, %rd10, %rd12;\n");
+        ptx.push_str(&format!("    add.u64 %rd14, %rd13, {};\n\n", a_stage_bytes));
+
+        ptx.push_str("    and.b32 %r21, %r12, 15;\n");
+        ptx.push_str("    shr.u32 %r22, %r12, 4;\n");
+        for wm in 0..warp_m_tiles {
+            ptx.push_str(&format!("    add.u32 %r23, %r13, {};\n", wm * 16));
+            ptx.push_str("    add.u32 %r23, %r23, %r21;\n");
+            ptx.push_str("    and.b32 %r24, %r23, 1;\n");
+            ptx.push_str("    xor.b32 %r24, %r22, %r24;\n");
+            ptx.push_str("    shl.b32 %r25, %r23, 5;\n");
+            ptx.push_str("    shl.b32 %r24, %r24, 4;\n");
+            ptx.push_str("    or.b32 %r25, %r25, %r24;\n");
+            ptx.push_str("    cvt.u64.u32 %rd15, %r25;\n");
+            ptx.push_str("    add.u64 %rd15, %rd13, %rd15;\n");
+            let reg_off = wm * 4;
+            ptx.push_str(&format!(
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a{}, %a{}, %a{}, %a{}}}, [%rd15];\n",
+                reg_off, reg_off + 1, reg_off + 2, reg_off + 3
+            ));
+        }
+
+        let b_row_shift = if is_128 { 8 } else { 7 };
+        for wn in 0..warp_n_tiles {
+            ptx.push_str(&format!("    add.u32 %r26, %r14, {};\n", wn * 16));
+            ptx.push_str("    shr.u32 %r27, %r26, 3;\n");
+            ptx.push_str("    add.u32 %r27, %r27, %r22;\n");
+            ptx.push_str("    and.b32 %r28, %r21, 7;\n");
+            ptx.push_str("    xor.b32 %r27, %r27, %r28;\n");
+            ptx.push_str(&format!("    shl.b32 %r29, %r21, {};\n", b_row_shift));
+            ptx.push_str("    shl.b32 %r27, %r27, 4;\n");
+            ptx.push_str("    or.b32 %r29, %r29, %r27;\n");
+            ptx.push_str("    cvt.u64.u32 %rd16, %r29;\n");
+            ptx.push_str("    add.u64 %rd16, %rd14, %rd16;\n");
+            let b_off = wn * 4;
+            ptx.push_str(&format!(
+                "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b{}, %b{}, %b{}, %b{}}}, [%rd16];\n",
+                b_off, b_off + 1, b_off + 2, b_off + 3
+            ));
+        }
+
+        for wm in 0..warp_m_tiles {
+            let a_off = wm * 4;
+            for nh in 0..n_halves {
+                let b_off = nh * 2;
+                let c_off = (wm * n_halves + nh) * 4;
+                ptx.push_str(&format!(
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%c{}, %c{}, %c{}, %c{}}}, {{%a{}, %a{}, %a{}, %a{}}}, {{%b{}, %b{}}}, {{%c{}, %c{}, %c{}, %c{}}};\n",
+                    c_off, c_off + 1, c_off + 2, c_off + 3,
+                    a_off, a_off + 1, a_off + 2, a_off + 3,
+                    b_off, b_off + 1,
+                    c_off, c_off + 1, c_off + 2, c_off + 3
+                ));
+            }
+        }
+
+        ptx.push_str("    mov.u32 %r8, %r18;\n");
+        ptx.push_str("    xor.b32 %r17, %r17, 1;\n");
+        ptx.push_str("    setp.lt.u32 %p3, %r8, %r3;\n");
+        ptx.push_str("    @%p3 bra $mw_loop;\n\n");
+
+        ptx.push_str("$mw_done:\n");
+        if config.activation == Activation::ReLU {
+            for i in 0..num_acc {
+                ptx.push_str(&format!("    max.f32 %c{}, %c{}, 0f00000000;\n", i, i));
+            }
+        }
+
+        ptx.push_str("    shr.u32 %r30, %r12, 2;\n");
+        ptx.push_str("    and.b32 %r31, %r12, 3;\n");
+        ptx.push_str("    shl.b32 %r31, %r31, 1;\n");
+        for wm in 0..warp_m_tiles {
+            for nh in 0..n_halves {
+                let c_off = (wm * n_halves + nh) * 4;
+                ptx.push_str("    add.u32 %r32, %r4, %r13;\n");
+                ptx.push_str(&format!("    add.u32 %r32, %r32, {};\n", wm * 16));
+                ptx.push_str("    add.u32 %r32, %r32, %r30;\n");
+                ptx.push_str("    add.u32 %r33, %r32, 8;\n");
+                ptx.push_str("    add.u32 %r34, %r5, %r14;\n");
+                ptx.push_str(&format!("    add.u32 %r34, %r34, {};\n", nh * 8));
+                ptx.push_str("    add.u32 %r34, %r34, %r31;\n");
+
+                ptx.push_str("    setp.lt.u32 %p4, %r34, %r2;\n");
+                ptx.push_str("    setp.lt.u32 %p5, %r32, %r1;\n");
+                ptx.push_str("    and.pred %p5, %p5, %p4;\n");
+                ptx.push_str("    mad.lo.u32 %r35, %r32, %r2, %r34;\n");
+                ptx.push_str("    mul.wide.u32 %rd18, %r35, 4;\n");
+                ptx.push_str("    add.u64 %rd18, %rd3, %rd18;\n");
+                ptx.push_str(&format!(
+                    "    @%p5 st.global.v2.f32 [%rd18], {{%c{}, %c{}}};\n",
+                    c_off, c_off + 1
+                ));
+
+                ptx.push_str("    setp.lt.u32 %p6, %r33, %r1;\n");
+                ptx.push_str("    and.pred %p6, %p6, %p4;\n");
+                ptx.push_str("    mad.lo.u32 %r36, %r33, %r2, %r34;\n");
+                ptx.push_str("    mul.wide.u32 %rd19, %r36, 4;\n");
+                ptx.push_str("    add.u64 %rd19, %rd3, %rd19;\n");
+                ptx.push_str(&format!(
+                    "    @%p6 st.global.v2.f32 [%rd19], {{%c{}, %c{}}};\n",
+                    c_off + 2, c_off + 3
+                ));
+            }
+        }
+
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_mw_cp_async_stage(
+        ptx: &mut String,
+        k_reg: &str,
+        stage_reg: &str,
+        bm: u32,
+        bn: u32,
+        num_threads: u32,
+        a_stage_bytes: u32,
+        stage_bytes: u32,
+    ) {
+        ptx.push_str(&format!("    mul.lo.u32 %r40, {}, {};\n", stage_reg, stage_bytes));
+        ptx.push_str("    add.u32 %r40, %r16, %r40;\n");
+
+        let a_chunks = bm * 2;
+        let a_iters = a_chunks / num_threads;
+        for it in 0..a_iters {
+            ptx.push_str(&format!("    add.u32 %r41, %r10, {};\n", it * num_threads));
+            ptx.push_str("    shr.u32 %r42, %r41, 1;\n");
+            ptx.push_str("    and.b32 %r43, %r41, 1;\n");
+            ptx.push_str("    and.b32 %r44, %r42, 1;\n");
+            ptx.push_str("    xor.b32 %r44, %r43, %r44;\n");
+            ptx.push_str("    shl.b32 %r45, %r42, 5;\n");
+            ptx.push_str("    shl.b32 %r44, %r44, 4;\n");
+            ptx.push_str("    or.b32 %r45, %r45, %r44;\n");
+            ptx.push_str("    add.u32 %r45, %r40, %r45;\n");
+
+            ptx.push_str("    add.u32 %r46, %r4, %r42;\n");
+            ptx.push_str("    shl.b32 %r47, %r43, 3;\n");
+            ptx.push_str(&format!("    add.u32 %r47, {}, %r47;\n", k_reg));
+            ptx.push_str("    mad.lo.u32 %r48, %r46, %r3, %r47;\n");
+            ptx.push_str("    mul.wide.u32 %rd20, %r48, 2;\n");
+            ptx.push_str("    add.u64 %rd20, %rd1, %rd20;\n");
+            ptx.push_str("    setp.lt.u32 %p7, %r46, %r1;\n");
+            ptx.push_str("    setp.lt.u32 %p8, %r47, %r3;\n");
+            ptx.push_str("    and.pred %p7, %p7, %p8;\n");
+            ptx.push_str("    @%p7 cp.async.ca.shared.global [%r45], [%rd20], 16;\n");
+        }
+
+        let b_chunks = 16 * (bn / 8);
+        let b_iters = b_chunks / num_threads;
+        let b_row_shift = if bn >= 128 { 8 } else { 7 };
+        let b_chunks_per_row_shift = if bn >= 128 { 4 } else { 3 };
+        let b_chunks_mask = (bn / 8) - 1;
+        for it in 0..b_iters {
+            ptx.push_str(&format!("    add.u32 %r49, %r10, {};\n", it * num_threads));
+            ptx.push_str(&format!("    shr.u32 %r50, %r49, {};\n", b_chunks_per_row_shift));
+            ptx.push_str(&format!("    and.b32 %r51, %r49, {};\n", b_chunks_mask));
+            ptx.push_str("    and.b32 %r52, %r50, 7;\n");
+            ptx.push_str("    xor.b32 %r52, %r51, %r52;\n");
+            ptx.push_str(&format!("    shl.b32 %r53, %r50, {};\n", b_row_shift));
+            ptx.push_str("    shl.b32 %r52, %r52, 4;\n");
+            ptx.push_str("    or.b32 %r53, %r53, %r52;\n");
+            ptx.push_str(&format!("    add.u32 %r54, %r40, {};\n", a_stage_bytes));
+            ptx.push_str("    add.u32 %r53, %r54, %r53;\n");
+
+            ptx.push_str(&format!("    add.u32 %r55, {}, %r50;\n", k_reg));
+            ptx.push_str("    shl.b32 %r56, %r51, 3;\n");
+            ptx.push_str("    add.u32 %r56, %r5, %r56;\n");
+            ptx.push_str("    mad.lo.u32 %r57, %r55, %r2, %r56;\n");
+            ptx.push_str("    mul.wide.u32 %rd21, %r57, 2;\n");
+            ptx.push_str("    add.u64 %rd21, %rd2, %rd21;\n");
+            ptx.push_str("    setp.lt.u32 %p9, %r55, %r3;\n");
+            ptx.push_str("    setp.lt.u32 %p10, %r56, %r2;\n");
+            ptx.push_str("    and.pred %p9, %p9, %p10;\n");
+            ptx.push_str("    @%p9 cp.async.ca.shared.global [%r53], [%rd21], 16;\n");
+        }
     }
 
     fn emit_cp_async_stage(ptx: &mut String, k_reg: &str, stage_reg: &str) {
@@ -820,7 +1118,8 @@ impl PtxGenerator {
     }
 
     pub fn emit_flash_attention(&self, kernel_name: &str, config: &FlashAttentionConfig) -> String {
-        let mut ptx = String::with_capacity(6144);
+        let elems_per_thread = config.head_dim.div_ceil(64).max(1);
+        let mut ptx = String::with_capacity(8192);
         ptx.push_str(".version 8.0\n");
         ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
         ptx.push_str(".address_size 64\n\n");
@@ -836,10 +1135,13 @@ impl PtxGenerator {
         ptx.push_str(".maxntid 64, 1, 1\n");
         ptx.push_str("{\n");
         ptx.push_str("    .shared .align 16 .b8 smem_red[256];\n\n");
-        ptx.push_str("    .reg .pred %p<8>;\n");
-        ptx.push_str("    .reg .b32 %r<20>;\n");
+        ptx.push_str(&format!("    .reg .pred %p<{}>;\n", 8 + elems_per_thread));
+        ptx.push_str(&format!("    .reg .pred %pc<{}>;\n", elems_per_thread));
+        ptx.push_str("    .reg .b32 %r<24>;\n");
         ptx.push_str("    .reg .b64 %rd<24>;\n");
-        ptx.push_str("    .reg .f32 %f<20>;\n\n");
+        ptx.push_str("    .reg .f32 %f<20>;\n");
+        ptx.push_str(&format!("    .reg .f32 %fq<{}>;\n", elems_per_thread));
+        ptx.push_str(&format!("    .reg .f32 %fo<{}>;\n\n", elems_per_thread));
 
         ptx.push_str("    ld.param.u64 %rd1, [param_q];\n");
         ptx.push_str("    ld.param.u64 %rd2, [param_k];\n");
@@ -851,11 +1153,14 @@ impl PtxGenerator {
         ptx.push_str("    mov.u32 %r3, %ctaid.x;\n");
         ptx.push_str("    mov.u32 %r4, %tid.x;\n");
         ptx.push_str("    mov.u32 %r5, %ctaid.y;\n");
+        // Boundary predication for arbitrary unaligned seq_len
+        ptx.push_str("    setp.ge.u32 %p0, %r3, %r1;\n");
+        ptx.push_str("    @%p0 bra $fa_exit;\n\n");
+
         ptx.push_str("    mul.lo.u32 %r6, %r1, %r2;\n");
         ptx.push_str("    mul.lo.u32 %r6, %r5, %r6;\n");
         ptx.push_str("    mad.lo.u32 %r7, %r3, %r2, %r6;\n\n");
 
-        ptx.push_str("    setp.lt.u32 %p1, %r4, %r2;\n");
         ptx.push_str("    mov.u64 %rd11, smem_red;\n");
         ptx.push_str("    cvta.shared.u64 %rd10, %rd11;\n");
         ptx.push_str("    mul.wide.u32 %rd13, %r4, 4;\n");
@@ -863,16 +1168,22 @@ impl PtxGenerator {
 
         let scale = 1.0f32 / (config.head_dim as f32).sqrt();
         ptx.push_str(&format!("    mov.f32 %f1, 0f{:08X};\n", scale.to_bits()));
-        ptx.push_str("    mov.f32 %f2, 0f00000000;\n");
-        ptx.push_str("    @%p1 add.u32 %r15, %r7, %r4;\n");
-        ptx.push_str("    @%p1 mul.wide.u32 %rd5, %r15, 4;\n");
-        ptx.push_str("    @%p1 add.u64 %rd6, %rd1, %rd5;\n");
-        ptx.push_str("    @%p1 ld.global.f32 %f2, [%rd6];\n\n");
 
-        ptx.push_str("    mov.f32 %f3, 0f00000000;\n");
-        ptx.push_str("    mov.f32 %f4, 0fFF800000;\n");
-        ptx.push_str("    mov.f32 %f5, 0f00000000;\n");
-        ptx.push_str("    mov.f32 %f6, 0f3FB8AA3B;\n\n");
+        for e in 0..elems_per_thread {
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
+            ptx.push_str(&format!("    setp.lt.u32 %pc{}, %r16, %r2;\n", e));
+            ptx.push_str(&format!("    mov.f32 %fq{}, 0f00000000;\n", e));
+            ptx.push_str(&format!("    mov.f32 %fo{}, 0f00000000;\n", e));
+            ptx.push_str(&format!("    @%pc{} add.u32 %r15, %r7, %r16;\n", e));
+            ptx.push_str(&format!("    @%pc{} mul.wide.u32 %rd5, %r15, 4;\n", e));
+            ptx.push_str(&format!("    @%pc{} add.u64 %rd6, %rd1, %rd5;\n", e));
+            ptx.push_str(&format!("    @%pc{} ld.global.f32 %fq{}, [%rd6];\n", e, e));
+        }
+        ptx.push('\n');
+
+        ptx.push_str("    mov.f32 %f4, 0fFF800000;\n"); // m = -inf
+        ptx.push_str("    mov.f32 %f5, 0f00000000;\n"); // l = 0
+        ptx.push_str("    mov.f32 %f6, 0f3FB8AA3B;\n\n"); // log2(e)
 
         if config.is_causal {
             ptx.push_str("    add.u32 %r10, %r3, 1;\n");
@@ -887,12 +1198,16 @@ impl PtxGenerator {
         ptx.push_str("    @%p2 bra $fa_j_done;\n\n");
 
         ptx.push_str("    mad.lo.u32 %r11, %r8, %r2, %r6;\n");
-        ptx.push_str("    add.u32 %r12, %r11, %r4;\n");
-        ptx.push_str("    mul.wide.u32 %rd14, %r12, 4;\n");
-        ptx.push_str("    mov.f32 %f7, 0f00000000;\n");
-        ptx.push_str("    @%p1 add.u64 %rd15, %rd2, %rd14;\n");
-        ptx.push_str("    @%p1 ld.global.f32 %f7, [%rd15];\n");
-        ptx.push_str("    mul.f32 %f8, %f2, %f7;\n");
+        ptx.push_str("    mov.f32 %f8, 0f00000000;\n");
+        for e in 0..elems_per_thread {
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
+            ptx.push_str(&format!("    add.u32 %r12, %r11, %r16;\n"));
+            ptx.push_str("    mul.wide.u32 %rd14, %r12, 4;\n");
+            ptx.push_str("    mov.f32 %f7, 0f00000000;\n");
+            ptx.push_str(&format!("    @%pc{} add.u64 %rd15, %rd2, %rd14;\n", e));
+            ptx.push_str(&format!("    @%pc{} ld.global.f32 %f7, [%rd15];\n", e));
+            ptx.push_str(&format!("    fma.rn.f32 %f8, %fq{}, %f7, %f8;\n", e));
+        }
         ptx.push_str("    st.f32 [%rd12], %f8;\n");
         ptx.push_str("    bar.sync 0;\n\n");
 
@@ -922,24 +1237,32 @@ impl PtxGenerator {
         ptx.push_str("    ex2.approx.f32 %f14, %f14;\n");
         ptx.push_str("    fma.rn.f32 %f5, %f5, %f13, %f14;\n\n");
 
-        ptx.push_str("    mov.f32 %f15, 0f00000000;\n");
-        ptx.push_str("    @%p1 add.u64 %rd18, %rd3, %rd14;\n");
-        ptx.push_str("    @%p1 ld.global.f32 %f15, [%rd18];\n");
-        ptx.push_str("    mul.f32 %f3, %f3, %f13;\n");
-        ptx.push_str("    fma.rn.f32 %f3, %f14, %f15, %f3;\n");
+        for e in 0..elems_per_thread {
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
+            ptx.push_str("    add.u32 %r12, %r11, %r16;\n");
+            ptx.push_str("    mul.wide.u32 %rd14, %r12, 4;\n");
+            ptx.push_str("    mov.f32 %f15, 0f00000000;\n");
+            ptx.push_str(&format!("    @%pc{} add.u64 %rd18, %rd3, %rd14;\n", e));
+            ptx.push_str(&format!("    @%pc{} ld.global.f32 %f15, [%rd18];\n", e));
+            ptx.push_str(&format!("    mul.f32 %fo{}, %fo{}, %f13;\n", e, e));
+            ptx.push_str(&format!("    fma.rn.f32 %fo{}, %f14, %f15, %fo{};\n", e, e));
+        }
         ptx.push_str("    mov.f32 %f4, %f12;\n");
         ptx.push_str("    bar.sync 0;\n");
         ptx.push_str("    add.u32 %r8, %r8, 1;\n");
         ptx.push_str("    bra $fa_j_loop;\n\n");
 
         ptx.push_str("$fa_j_done:\n");
-        ptx.push_str("    @!%p1 bra $fa_exit;\n");
         ptx.push_str("    div.rn.f32 %f16, 0f3F800000, %f5;\n");
-        ptx.push_str("    mul.f32 %f3, %f3, %f16;\n");
-        ptx.push_str("    add.u32 %r14, %r7, %r4;\n");
-        ptx.push_str("    mul.wide.u32 %rd19, %r14, 4;\n");
-        ptx.push_str("    add.u64 %rd20, %rd4, %rd19;\n");
-        ptx.push_str("    st.global.f32 [%rd20], %f3;\n\n");
+        for e in 0..elems_per_thread {
+            ptx.push_str(&format!("    mul.f32 %fo{}, %fo{}, %f16;\n", e, e));
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
+            ptx.push_str(&format!("    @%pc{} add.u32 %r14, %r7, %r16;\n", e));
+            ptx.push_str(&format!("    @%pc{} mul.wide.u32 %rd19, %r14, 4;\n", e));
+            ptx.push_str(&format!("    @%pc{} add.u64 %rd20, %rd4, %rd19;\n", e));
+            ptx.push_str(&format!("    @%pc{} st.global.f32 [%rd20], %fo{};\n", e, e));
+        }
+        ptx.push('\n');
 
         ptx.push_str("$fa_exit:\n");
         ptx.push_str("    ret;\n");
@@ -956,18 +1279,29 @@ mod tests {
     #[test]
     fn test_async_cp_pipeline_emitted_for_sm80_plus() {
         let gen = PtxGenerator::new(86);
-        let cfg = GemmConfig {
+        let cfg_64 = GemmConfig {
             use_tensor_cores: true,
+            block_m: 64,
+            block_n: 64,
             ..GemmConfig::default()
         };
-        let ptx = gen.emit_tensor_core_gemm("gemm_async", &cfg);
-        assert!(ptx.contains(".target sm_86"));
-        assert!(ptx.contains(".shared .align 16 .b8 smem[2048]"));
-        assert!(ptx.contains("cp.async.ca.shared.global"));
-        assert!(ptx.contains("cp.async.commit_group"));
-        assert!(ptx.contains("cp.async.wait_group 1"));
-        assert!(ptx.contains("cp.async.wait_group 0"));
-        assert!(ptx.contains("wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32"));
+        let ptx64 = gen.emit_tensor_core_gemm("gemm_async_64", &cfg_64);
+        assert!(ptx64.contains(".target sm_86"));
+        assert!(ptx64.contains(".maxntid 128, 1, 1"));
+        assert!(ptx64.contains(".shared .align 16 .b8 smem[8192]"));
+        assert!(ptx64.contains("cp.async.ca.shared.global"));
+        assert!(ptx64.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"));
+        assert!(ptx64.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
+
+        let cfg_16 = GemmConfig {
+            use_tensor_cores: true,
+            block_m: 16,
+            block_n: 16,
+            ..GemmConfig::default()
+        };
+        let ptx16 = gen.emit_tensor_core_gemm("gemm_async_16", &cfg_16);
+        assert!(ptx16.contains(".shared .align 16 .b8 smem[2048]"));
+        assert!(ptx16.contains("wmma.mma.sync.aligned.row.row.m16n16k16.f32.f32"));
     }
 
     #[test]

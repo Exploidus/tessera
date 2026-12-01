@@ -9,13 +9,13 @@ use std::time::Instant;
 use tessera_backend_metal::MetalGenerator;
 use tessera_backend_ptx::PtxGenerator;
 use tessera_backend_spirv::SpirvGenerator;
-use tessera_ir::{Activation, DType, GemmConfig, RMSNormConfig, SwiGLUConfig};
+use tessera_ir::{Activation, DType, FlashAttentionConfig, GemmConfig, RMSNormConfig, SwiGLUConfig};
 use tessera_runtime::autotune::Autotuner;
 use tessera_runtime::GpuContext;
 
 #[pyfunction]
 fn version() -> &'static str {
-    "0.1.0"
+    "0.3.0"
 }
 
 #[pyfunction]
@@ -742,6 +742,279 @@ fn collective_all_reduce(_py: Python<'_>, rank_data: Vec<Vec<f32>>) -> PyResult<
     Ok(copy)
 }
 
+#[pyfunction]
+fn get_cuda_ptr(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
+    if let Ok(method) = obj.getattr("data_ptr") {
+        if let Ok(res) = method.call0() {
+            if let Ok(ptr) = res.extract::<u64>() {
+                return Ok(ptr);
+            }
+        }
+    }
+    if let Ok(cai) = obj.getattr("__cuda_array_interface__") {
+        if let Ok(dict) = cai.downcast::<PyDict>() {
+            if let Some(data) = dict.get_item("data")? {
+                if let Ok(tuple) = data.extract::<(u64, bool)>() {
+                    return Ok(tuple.0);
+                } else if let Ok(ptr) = data.extract::<u64>() {
+                    return Ok(ptr);
+                }
+            }
+        }
+    }
+    Err(PyRuntimeError::new_err(
+        "Object does not expose a CUDA device pointer via data_ptr() or __cuda_array_interface__",
+    ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (a_ptr, b_ptr, c_ptr, m, n, k, use_tensor_cores=None, activation=None))]
+fn matmul_ptr(
+    _py: Python<'_>,
+    mut a_ptr: u64,
+    mut b_ptr: u64,
+    mut c_ptr: u64,
+    mut m: u32,
+    mut n: u32,
+    mut k: u32,
+    use_tensor_cores: Option<bool>,
+    activation: Option<&str>,
+) -> PyResult<()> {
+    if a_ptr == 0 || b_ptr == 0 || c_ptr == 0 {
+        return Err(PyRuntimeError::new_err("Null CUDA pointer passed to matmul_ptr"));
+    }
+    let act = match activation.unwrap_or("none").to_lowercase().as_str() {
+        "relu" => Activation::ReLU,
+        "gelu" => Activation::GELU,
+        "sigmoid" => Activation::Sigmoid,
+        "swish" => Activation::Swish,
+        _ => Activation::None,
+    };
+    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
+    let ptx_gen = PtxGenerator::new(86);
+
+    let use_tc = use_tensor_cores.unwrap_or(false) && (m % 16 == 0 && n % 16 == 0 && k % 16 == 0);
+    let (ptx_code, kernel_name, grid_dim, block_dim) = if use_tc {
+        let kernel_name = "tessera_tc_gemm_ptr";
+        let use_mw = m >= 64 && n >= 64 && m % 64 == 0 && n % 64 == 0;
+        let config = GemmConfig {
+            block_m: if use_mw { 64 } else { 16 },
+            block_n: if use_mw { 64 } else { 16 },
+            block_k: 16,
+            warp_m: 32,
+            warp_n: 32,
+            num_threads: if use_mw { 128 } else { 32 },
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F32,
+            acc_dtype: DType::F32,
+            use_swizzle: true,
+            use_tensor_cores: true,
+            activation: act,
+        };
+        let code = ptx_gen.emit_async_tensor_core_gemm(kernel_name, &config);
+        let grid = if use_mw {
+            (n / 64, m / 64, 1u32)
+        } else {
+            (n / 16, m / 16, 1u32)
+        };
+        let block = (config.num_threads as u32, 1u32, 1u32);
+        (code, kernel_name, grid, block)
+    } else {
+        let kernel_name = "tessera_tiled_gemm_ptr";
+        let config = GemmConfig {
+            block_m: 16,
+            block_n: 16,
+            block_k: 16,
+            warp_m: 16,
+            warp_n: 16,
+            num_threads: 256,
+            a_dtype: DType::F32,
+            b_dtype: DType::F32,
+            c_dtype: DType::F32,
+            acc_dtype: DType::F32,
+            use_swizzle: true,
+            use_tensor_cores: false,
+            activation: act,
+        };
+        let code = ptx_gen.emit_tiled_gemm(kernel_name, &config);
+        let grid = ((n + 15) / 16, (m + 15) / 16, 1u32);
+        let block = (16u32, 16u32, 1u32);
+        (code, kernel_name, grid, block)
+    };
+
+    let module = gpu.load_ptx(&ptx_code).map_err(|e| PyRuntimeError::new_err(e))?;
+    let kernel = module
+        .get_kernel(kernel_name)
+        .map_err(|e| PyRuntimeError::new_err(e))?;
+
+    let mut args: [*mut c_void; 6] = [
+        &mut a_ptr as *mut _ as *mut c_void,
+        &mut b_ptr as *mut _ as *mut c_void,
+        &mut c_ptr as *mut _ as *mut c_void,
+        &mut m as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+        &mut k as *mut _ as *mut c_void,
+    ];
+
+    unsafe {
+        kernel
+            .launch(grid_dim, block_dim, 0, &mut args)
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+    }
+    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature = (q_ptr, k_ptr, v_ptr, out_ptr, batch_size, num_heads, seq_len, head_dim, is_causal=None))]
+fn flash_attention_ptr(
+    _py: Python<'_>,
+    mut q_ptr: u64,
+    mut k_ptr: u64,
+    mut v_ptr: u64,
+    mut out_ptr: u64,
+    batch_size: u32,
+    num_heads: u32,
+    mut seq_len: u32,
+    mut head_dim: u32,
+    is_causal: Option<bool>,
+) -> PyResult<()> {
+    if q_ptr == 0 || k_ptr == 0 || v_ptr == 0 || out_ptr == 0 {
+        return Err(PyRuntimeError::new_err(
+            "Null CUDA pointer passed to flash_attention_ptr",
+        ));
+    }
+    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
+    let ptx_gen = PtxGenerator::new(86);
+    let kernel_name = "tessera_flash_attention_ptr";
+
+    let config = FlashAttentionConfig {
+        batch_size: batch_size as usize,
+        num_heads: num_heads as usize,
+        seq_len: seq_len as usize,
+        head_dim: head_dim as usize,
+        is_causal: is_causal.unwrap_or(false),
+    };
+
+    let ptx = ptx_gen.emit_flash_attention(kernel_name, &config);
+    let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
+    let kernel = module
+        .get_kernel(kernel_name)
+        .map_err(|e| PyRuntimeError::new_err(e))?;
+
+    let grid = (seq_len, batch_size * num_heads, 1u32);
+    let block = (64u32, 1u32, 1u32);
+
+    let mut args: [*mut c_void; 6] = [
+        &mut q_ptr as *mut _ as *mut c_void,
+        &mut k_ptr as *mut _ as *mut c_void,
+        &mut v_ptr as *mut _ as *mut c_void,
+        &mut out_ptr as *mut _ as *mut c_void,
+        &mut seq_len as *mut _ as *mut c_void,
+        &mut head_dim as *mut _ as *mut c_void,
+    ];
+
+    unsafe {
+        kernel
+            .launch(grid, block, 0, &mut args)
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+    }
+    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(signature = (in_ptr, weight_ptr, out_ptr, num_rows, hidden_dim, eps=None))]
+fn rmsnorm_ptr(
+    _py: Python<'_>,
+    mut in_ptr: u64,
+    mut weight_ptr: u64,
+    mut out_ptr: u64,
+    num_rows: u32,
+    mut hidden_dim: u32,
+    eps: Option<f32>,
+) -> PyResult<()> {
+    if in_ptr == 0 || weight_ptr == 0 || out_ptr == 0 {
+        return Err(PyRuntimeError::new_err("Null CUDA pointer passed to rmsnorm_ptr"));
+    }
+    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
+    let kernel_name = "tessera_rmsnorm_ptr";
+    let config = RMSNormConfig {
+        num_rows: num_rows as usize,
+        hidden_dim: hidden_dim as usize,
+        eps: eps.unwrap_or(1e-5),
+    };
+
+    let ptx_gen = PtxGenerator::new(86);
+    let ptx = ptx_gen.emit_rmsnorm(kernel_name, &config);
+    let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
+    let kernel = module
+        .get_kernel(kernel_name)
+        .map_err(|e| PyRuntimeError::new_err(e))?;
+
+    let grid = (num_rows, 1u32, 1u32);
+    let block = (256u32, 1u32, 1u32);
+
+    let mut args: [*mut c_void; 4] = [
+        &mut in_ptr as *mut _ as *mut c_void,
+        &mut weight_ptr as *mut _ as *mut c_void,
+        &mut out_ptr as *mut _ as *mut c_void,
+        &mut hidden_dim as *mut _ as *mut c_void,
+    ];
+
+    unsafe {
+        kernel
+            .launch(grid, block, 0, &mut args)
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+    }
+    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
+    Ok(())
+}
+
+#[pyfunction]
+fn swiglu_ptr(
+    _py: Python<'_>,
+    mut x_ptr: u64,
+    mut gate_ptr: u64,
+    mut out_ptr: u64,
+    mut n: u32,
+) -> PyResult<()> {
+    if x_ptr == 0 || gate_ptr == 0 || out_ptr == 0 {
+        return Err(PyRuntimeError::new_err("Null CUDA pointer passed to swiglu_ptr"));
+    }
+    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
+    let kernel_name = "tessera_swiglu_ptr";
+    let config = SwiGLUConfig {
+        num_elements: n as usize,
+    };
+
+    let ptx_gen = PtxGenerator::new(86);
+    let ptx = ptx_gen.emit_swiglu(kernel_name, &config);
+    let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
+    let kernel = module
+        .get_kernel(kernel_name)
+        .map_err(|e| PyRuntimeError::new_err(e))?;
+
+    let grid = ((n + 255) / 256, 1u32, 1u32);
+    let block = (256u32, 1u32, 1u32);
+
+    let mut args: [*mut c_void; 4] = [
+        &mut x_ptr as *mut _ as *mut c_void,
+        &mut gate_ptr as *mut _ as *mut c_void,
+        &mut out_ptr as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+
+    unsafe {
+        kernel
+            .launch(grid, block, 0, &mut args)
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+    }
+    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
+    Ok(())
+}
+
 #[pymodule]
 fn tessera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -749,11 +1022,16 @@ fn tessera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(compile_vulkan, m)?)?;
     m.add_function(wrap_pyfunction!(compile_metal, m)?)?;
+    m.add_function(wrap_pyfunction!(get_cuda_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(matmul, m)?)?;
+    m.add_function(wrap_pyfunction!(matmul_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(matmul_arbitrary, m)?)?;
     m.add_function(wrap_pyfunction!(matmul_tensor_core, m)?)?;
     m.add_function(wrap_pyfunction!(rmsnorm, m)?)?;
+    m.add_function(wrap_pyfunction!(rmsnorm_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(swiglu, m)?)?;
+    m.add_function(wrap_pyfunction!(swiglu_ptr, m)?)?;
+    m.add_function(wrap_pyfunction!(flash_attention_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(autotune_gemm, m)?)?;
     m.add_function(wrap_pyfunction!(bench_gemm, m)?)?;
     m.add_function(wrap_pyfunction!(bench_tensor_core, m)?)?;
