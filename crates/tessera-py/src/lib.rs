@@ -9,7 +9,9 @@ use std::time::Instant;
 use tessera_backend_metal::MetalGenerator;
 use tessera_backend_ptx::PtxGenerator;
 use tessera_backend_spirv::SpirvGenerator;
-use tessera_ir::{Activation, DType, FlashAttentionConfig, GemmConfig, RMSNormConfig, SwiGLUConfig};
+use tessera_ir::{
+    Activation, DType, FlashAttentionConfig, GemmConfig, RMSNormConfig, SwiGLUConfig,
+};
 use tessera_runtime::autotune::Autotuner;
 use tessera_runtime::GpuContext;
 
@@ -781,7 +783,9 @@ fn matmul_ptr(
     activation: Option<&str>,
 ) -> PyResult<()> {
     if a_ptr == 0 || b_ptr == 0 || c_ptr == 0 {
-        return Err(PyRuntimeError::new_err("Null CUDA pointer passed to matmul_ptr"));
+        return Err(PyRuntimeError::new_err(
+            "Null CUDA pointer passed to matmul_ptr",
+        ));
     }
     let act = match activation.unwrap_or("none").to_lowercase().as_str() {
         "relu" => Activation::ReLU,
@@ -843,7 +847,9 @@ fn matmul_ptr(
         (code, kernel_name, grid, block)
     };
 
-    let module = gpu.load_ptx(&ptx_code).map_err(|e| PyRuntimeError::new_err(e))?;
+    let module = gpu
+        .load_ptx(&ptx_code)
+        .map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel = module
         .get_kernel(kernel_name)
         .map_err(|e| PyRuntimeError::new_err(e))?;
@@ -936,7 +942,9 @@ fn rmsnorm_ptr(
     eps: Option<f32>,
 ) -> PyResult<()> {
     if in_ptr == 0 || weight_ptr == 0 || out_ptr == 0 {
-        return Err(PyRuntimeError::new_err("Null CUDA pointer passed to rmsnorm_ptr"));
+        return Err(PyRuntimeError::new_err(
+            "Null CUDA pointer passed to rmsnorm_ptr",
+        ));
     }
     let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_rmsnorm_ptr";
@@ -981,7 +989,9 @@ fn swiglu_ptr(
     mut n: u32,
 ) -> PyResult<()> {
     if x_ptr == 0 || gate_ptr == 0 || out_ptr == 0 {
-        return Err(PyRuntimeError::new_err("Null CUDA pointer passed to swiglu_ptr"));
+        return Err(PyRuntimeError::new_err(
+            "Null CUDA pointer passed to swiglu_ptr",
+        ));
     }
     let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_swiglu_ptr";

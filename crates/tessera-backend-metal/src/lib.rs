@@ -193,7 +193,9 @@ impl MetalGenerator {
         ));
         msl.push_str("    simdgroup_half8x8 a_frag;\n");
         msl.push_str("    simdgroup_half8x8 b_frag;\n");
-        msl.push_str("    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n");
+        msl.push_str(
+            "    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n",
+        );
         msl.push_str("    uint row = tg_pos.y * 8;\n");
         msl.push_str("    uint col = tg_pos.x * 8;\n");
         msl.push_str("    for (uint k = 0; k < dims.z; k += 8) {\n");
@@ -335,11 +337,13 @@ mod tests {
         assert!(fp8.contains("0.015625f"));
 
         let mut mod_fa = KernelModule::new("mtl_fa");
-        mod_fa.ops.push(TileOp::FlashAttention(FlashAttentionConfig {
-            head_dim: 256,
-            is_causal: true,
-            ..FlashAttentionConfig::default()
-        }));
+        mod_fa
+            .ops
+            .push(TileOp::FlashAttention(FlashAttentionConfig {
+                head_dim: 256,
+                is_causal: true,
+                ..FlashAttentionConfig::default()
+            }));
         let fa = gen.compile(&mod_fa);
         assert!(fa.contains("threadgroup float smem_red[64]"));
         assert!(fa.contains("min(dims.x, qi + 1)"));

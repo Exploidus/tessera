@@ -129,10 +129,18 @@ impl SpirvGenerator {
         code.push_str("#extension GL_KHR_shader_subgroup_basic : enable\n");
         code.push_str("#extension GL_EXT_shader_16bit_storage : enable\n");
         code.push_str("layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;\n\n");
-        code.push_str("layout(std430, set = 0, binding = 0) readonly buffer BufferA { float16_t a[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 1) readonly buffer BufferB { float16_t b[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 2) writeonly buffer BufferC { float c[]; };\n");
-        code.push_str("layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n");
+        code.push_str(
+            "layout(std430, set = 0, binding = 0) readonly buffer BufferA { float16_t a[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 1) readonly buffer BufferB { float16_t b[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 2) writeonly buffer BufferC { float c[]; };\n",
+        );
+        code.push_str(
+            "layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n",
+        );
         code.push_str(&format!("void main() /* {} */ {{\n", kernel_name));
         code.push_str("    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;\n");
         code.push_str("    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;\n");
@@ -145,7 +153,9 @@ impl SpirvGenerator {
         code.push_str("        matC = coopMatMulAdd(matA, matB, matC);\n");
         code.push_str("    }\n");
         if config.activation == Activation::ReLU {
-            code.push_str("    for (int i = 0; i < matC.length(); ++i) { matC[i] = max(matC[i], 0.0); }\n");
+            code.push_str(
+                "    for (int i = 0; i < matC.length(); ++i) { matC[i] = max(matC[i], 0.0); }\n",
+            );
         }
         code.push_str("    coopMatStore(matC, c, row * dims.n + col, dims.n, gl_CooperativeMatrixLayoutRowMajor);\n");
         code.push_str("}\n");
@@ -157,11 +167,22 @@ impl SpirvGenerator {
         let mut code = String::with_capacity(2048);
         code.push_str("#version 450\n");
         code.push_str("layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;\n\n");
-        code.push_str("layout(std430, set = 0, binding = 0) readonly buffer BufferA { uint a_packed[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 1) readonly buffer BufferB { uint b_packed[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 2) writeonly buffer BufferC { float c[]; };\n");
-        code.push_str("layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n");
-        code.push_str(&format!("void main() /* {} ({:?}) */ {{\n", kernel_name, config.a_dtype));
+        code.push_str(
+            "layout(std430, set = 0, binding = 0) readonly buffer BufferA { uint a_packed[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 1) readonly buffer BufferB { uint b_packed[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 2) writeonly buffer BufferC { float c[]; };\n",
+        );
+        code.push_str(
+            "layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n",
+        );
+        code.push_str(&format!(
+            "void main() /* {} ({:?}) */ {{\n",
+            kernel_name, config.a_dtype
+        ));
         code.push_str("    uint row = gl_GlobalInvocationID.y;\n");
         code.push_str("    uint col = gl_GlobalInvocationID.x;\n");
         code.push_str("    if (row >= dims.m || col >= dims.n) return;\n");
@@ -200,11 +221,21 @@ impl SpirvGenerator {
         let mut code = String::with_capacity(2048);
         code.push_str("#version 450\n");
         code.push_str("layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n\n");
-        code.push_str("layout(std430, set = 0, binding = 0) readonly buffer BufferQ { float q[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 1) readonly buffer BufferK { float k[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 2) readonly buffer BufferV { float v[]; };\n");
-        code.push_str("layout(std430, set = 0, binding = 3) writeonly buffer BufferO { float out_buf[]; };\n");
-        code.push_str("layout(push_constant) uniform AttnDims { uint seq_len; uint head_dim; } dims;\n");
+        code.push_str(
+            "layout(std430, set = 0, binding = 0) readonly buffer BufferQ { float q[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 1) readonly buffer BufferK { float k[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 2) readonly buffer BufferV { float v[]; };\n",
+        );
+        code.push_str(
+            "layout(std430, set = 0, binding = 3) writeonly buffer BufferO { float out_buf[]; };\n",
+        );
+        code.push_str(
+            "layout(push_constant) uniform AttnDims { uint seq_len; uint head_dim; } dims;\n",
+        );
         code.push_str("shared float smem_red[64];\n\n");
         code.push_str(&format!("void main() /* {} */ {{\n", kernel_name));
         code.push_str("    uint qi = gl_WorkGroupID.x;\n");
@@ -344,11 +375,13 @@ mod tests {
         assert!(quant.contains("bitfieldExtract"));
 
         let mut mod_fa = KernelModule::new("vk_fa");
-        mod_fa.ops.push(TileOp::FlashAttention(FlashAttentionConfig {
-            head_dim: 128,
-            is_causal: true,
-            ..FlashAttentionConfig::default()
-        }));
+        mod_fa
+            .ops
+            .push(TileOp::FlashAttention(FlashAttentionConfig {
+                head_dim: 128,
+                is_causal: true,
+                ..FlashAttentionConfig::default()
+            }));
         let fa = gen.compile(&mod_fa);
         assert!(fa.contains("smem_red[64]"));
         assert!(fa.contains("min(dims.seq_len, qi + 1u)"));

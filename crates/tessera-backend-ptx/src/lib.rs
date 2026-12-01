@@ -400,7 +400,10 @@ impl PtxGenerator {
         ptx.push_str(")\n");
         ptx.push_str(&format!(".maxntid {}, 1, 1\n", num_threads));
         ptx.push_str("{\n");
-        ptx.push_str(&format!("    .shared .align 16 .b8 smem[{}];\n\n", total_smem));
+        ptx.push_str(&format!(
+            "    .shared .align 16 .b8 smem[{}];\n\n",
+            total_smem
+        ));
 
         let num_acc = warp_m_tiles * n_halves * 4;
         ptx.push_str("    .reg .b32 %a<16>;\n");
@@ -576,7 +579,8 @@ impl PtxGenerator {
                 ptx.push_str("    add.u64 %rd18, %rd3, %rd18;\n");
                 ptx.push_str(&format!(
                     "    @%p5 st.global.v2.f32 [%rd18], {{%c{}, %c{}}};\n",
-                    c_off, c_off + 1
+                    c_off,
+                    c_off + 1
                 ));
 
                 ptx.push_str("    setp.lt.u32 %p6, %r33, %r1;\n");
@@ -586,7 +590,8 @@ impl PtxGenerator {
                 ptx.push_str("    add.u64 %rd19, %rd3, %rd19;\n");
                 ptx.push_str(&format!(
                     "    @%p6 st.global.v2.f32 [%rd19], {{%c{}, %c{}}};\n",
-                    c_off + 2, c_off + 3
+                    c_off + 2,
+                    c_off + 3
                 ));
             }
         }
@@ -607,7 +612,10 @@ impl PtxGenerator {
         a_stage_bytes: u32,
         stage_bytes: u32,
     ) {
-        ptx.push_str(&format!("    mul.lo.u32 %r40, {}, {};\n", stage_reg, stage_bytes));
+        ptx.push_str(&format!(
+            "    mul.lo.u32 %r40, {}, {};\n",
+            stage_reg, stage_bytes
+        ));
         ptx.push_str("    add.u32 %r40, %r16, %r40;\n");
 
         let a_chunks = bm * 2;
@@ -642,7 +650,10 @@ impl PtxGenerator {
         let b_chunks_mask = (bn / 8) - 1;
         for it in 0..b_iters {
             ptx.push_str(&format!("    add.u32 %r49, %r10, {};\n", it * num_threads));
-            ptx.push_str(&format!("    shr.u32 %r50, %r49, {};\n", b_chunks_per_row_shift));
+            ptx.push_str(&format!(
+                "    shr.u32 %r50, %r49, {};\n",
+                b_chunks_per_row_shift
+            ));
             ptx.push_str(&format!("    and.b32 %r51, %r49, {};\n", b_chunks_mask));
             ptx.push_str("    and.b32 %r52, %r50, 7;\n");
             ptx.push_str("    xor.b32 %r52, %r51, %r52;\n");
@@ -1201,7 +1212,7 @@ impl PtxGenerator {
         ptx.push_str("    mov.f32 %f8, 0f00000000;\n");
         for e in 0..elems_per_thread {
             ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
-            ptx.push_str(&format!("    add.u32 %r12, %r11, %r16;\n"));
+            ptx.push_str("    add.u32 %r12, %r11, %r16;\n");
             ptx.push_str("    mul.wide.u32 %rd14, %r12, 4;\n");
             ptx.push_str("    mov.f32 %f7, 0f00000000;\n");
             ptx.push_str(&format!("    @%pc{} add.u64 %rd15, %rd2, %rd14;\n", e));
