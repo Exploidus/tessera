@@ -58,7 +58,7 @@ fn run_eval(
         d_a.upload(&h_a)?;
         d_b.upload(&h_b)?;
 
-        let ptx_gen = PtxGenerator::new(86);
+        let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
         let config = GemmConfig {
             activation,
             ..Default::default()
@@ -108,7 +108,7 @@ fn run_eval(
     d_a.upload(&h_a)?;
     d_b.upload(&h_b)?;
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let config = GemmConfig {
         activation,
         ..Default::default()

@@ -11,7 +11,11 @@ impl SwizzleConfig {
     pub fn compute(rows: usize, cols: usize, elem_bytes: usize) -> Self {
         let elements_per_line = 128 / elem_bytes.max(1);
         let shift = if elements_per_line >= 16 { 3 } else { 2 };
-        let mask = 0x1F;
+        // The XOR term must never push a column outside [0, cols): otherwise the
+        // swizzled offset spills into the next row and the mapping stops being a
+        // permutation. Only power-of-two widths can be XOR-swizzled safely.
+        let col_mask = if cols.is_power_of_two() { cols - 1 } else { 0 };
+        let mask = col_mask.min(0x1F);
 
         Self {
             rows,
@@ -80,5 +84,28 @@ mod tests {
             banks.insert(bank);
         }
         assert_eq!(banks.len(), 32);
+    }
+
+    #[test]
+    fn test_swizzle_stays_inside_row_and_is_a_permutation() {
+        for &cols in &[8usize, 16, 32, 64, 128] {
+            let swizzle = SwizzleConfig::compute(256, cols, 2);
+            for row in 0..256 {
+                let mut seen = std::collections::HashSet::new();
+                for col in 0..cols {
+                    let off = swizzle.swizzled_offset(row, col);
+                    assert!(off >= row * cols && off < (row + 1) * cols);
+                    seen.insert(off);
+                }
+                assert_eq!(seen.len(), cols);
+            }
+        }
+    }
+
+    #[test]
+    fn test_swizzle_disabled_for_non_power_of_two_width() {
+        let swizzle = SwizzleConfig::compute(32, 24, 4);
+        assert_eq!(swizzle.mask, 0);
+        assert_eq!(swizzle.swizzled_offset(5, 7), 5 * 24 + 7);
     }
 }

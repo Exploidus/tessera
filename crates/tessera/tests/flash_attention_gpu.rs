@@ -1,7 +1,8 @@
+mod common;
+
 use std::ffi::c_void;
 use tessera::backend_ptx::PtxGenerator;
 use tessera::ir::{FlashAttentionConfig, KernelModule};
-use tessera::runtime::GpuContext;
 
 fn cpu_attention(
     q: &[f32],
@@ -60,7 +61,7 @@ fn cpu_attention(
 }
 
 fn run_flash_attention_case(is_causal: bool) {
-    let Ok(gpu) = GpuContext::init() else {
+    let Some(gpu) = common::gpu_or_skip() else {
         return;
     };
 
@@ -89,7 +90,7 @@ fn run_flash_attention_case(is_causal: bool) {
         is_causal,
     };
     let module = KernelModule::with_flash_attention("flash_attn_v2", cfg);
-    let ptx = PtxGenerator::new(86).compile(&module);
+    let ptx = PtxGenerator::new(gpu.ptx_target_sm()).compile(&module);
 
     let cu_mod = gpu.load_ptx(&ptx).expect("PTX load failed");
     let kernel = cu_mod

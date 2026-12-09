@@ -83,9 +83,13 @@ impl Autotuner {
         ];
 
         let mut best_profile = None;
-        let ptx_gen = PtxGenerator::new(86);
+        let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
 
         for (idx, cfg) in candidates.into_iter().enumerate() {
+            // The WMMA candidate has no edge handling: it needs 16-aligned shapes.
+            if cfg.use_tensor_cores && (m % 16 != 0 || n % 16 != 0 || k % 16 != 0) {
+                continue;
+            }
             let kernel_name = format!("autotune_candidate_{}_{}x{}", idx, m, n);
             let ptx = if cfg.use_tensor_cores {
                 ptx_gen.emit_tensor_core_gemm(&kernel_name, &cfg)
@@ -124,7 +128,7 @@ impl Autotuner {
                     )
                 } else {
                     (
-                        ((n as u32) / 16, (m as u32) / 16, 1u32),
+                        (((n as u32) + 15) / 16, ((m as u32) + 15) / 16, 1u32),
                         (32u32, 1u32, 1u32),
                     )
                 }
@@ -151,20 +155,25 @@ impl Autotuner {
                 &mut p_k as *mut _ as *mut c_void,
             ];
 
-            // Warm-up
-            unsafe {
-                let _ = kernel.launch(grid, block, 0, &mut args);
+            // Warm-up. A candidate whose launch or execution fails must never be
+            // timed: a failed launch returns almost instantly and would "win".
+            let warm = unsafe { kernel.launch(grid, block, 0, &mut args) };
+            if warm.is_err() || gpu.sync().is_err() {
+                continue;
             }
-            let _ = gpu.sync();
 
             let iters = 10;
             let start = Instant::now();
+            let mut failed = false;
             for _ in 0..iters {
-                unsafe {
-                    let _ = kernel.launch(grid, block, 0, &mut args);
+                if unsafe { kernel.launch(grid, block, 0, &mut args) }.is_err() {
+                    failed = true;
+                    break;
                 }
             }
-            let _ = gpu.sync();
+            if failed || gpu.sync().is_err() {
+                continue;
+            }
             let avg_time = start.elapsed() / iters;
 
             let total_flops = 2.0 * (m as f64) * (n as f64) * (k as f64);

@@ -1,7 +1,8 @@
+mod common;
+
 use std::ffi::c_void;
 use tessera::backend_ptx::PtxGenerator;
 use tessera::ir::{fusion::FusionEngine, Activation, GemmConfig, KernelModule, TileOp};
-use tessera::runtime::GpuContext;
 
 fn cpu_gemm_relu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
@@ -19,7 +20,7 @@ fn cpu_gemm_relu(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32>
 
 #[test]
 fn test_horizontal_and_vertical_fusion_gpu() {
-    let Ok(gpu) = GpuContext::init() else {
+    let Some(gpu) = common::gpu_or_skip() else {
         return;
     };
 
@@ -35,7 +36,7 @@ fn test_horizontal_and_vertical_fusion_gpu() {
     assert_eq!(stats.horizontal_fusions, 2);
     assert_eq!(stats.fused_ops, 1);
 
-    let ptx = PtxGenerator::new(86).compile(&optimized);
+    let ptx = PtxGenerator::new(gpu.ptx_target_sm()).compile(&optimized);
     let cu_mod = gpu.load_ptx(&ptx).expect("PTX load failed");
     let kernel = cu_mod
         .get_kernel("fused_qkv_relu")

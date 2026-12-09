@@ -87,3 +87,14 @@ Tested on NVIDIA GeForce RTX 3060 (12GB GDDR6, Driver 617.14, sm_86):
 ## License
 
 Dual-licensed under GNU Affero General Public License v3.0 (AGPL-3.0-or-later) and Commercial Proprietary terms. See [LICENSE](LICENSE) for details. Commercial licensing inquiries: `rahadbhuiya2021@gmail.com`.
+
+
+## Status & known limitations
+
+- **Executable backend:** only NVIDIA PTX is loaded and run by `tessera-runtime`. The Vulkan (GLSL) and Metal (MSL) emitters are codegen-only and are not exercised on real hardware yet. `emit_spirv_binary` returns a valid but empty module.
+- **FP8 GEMM** needs sm_89+ (PTX ISA 8.4) and has not been validated on hardware; INT4 GEMM needs sm_80+.
+- **Shapes:** the tensor-core kernels need M, N, K to be multiples of 16 (the Python `matmul_arbitrary` pads for you). Fused epilogues (`ReLU`, `GELU` = `x*sigmoid(1.702x)` approximation, `Sigmoid`, `Swish`) apply to every FP16/FP32 kernel; INT4 returns raw `s32`.
+- **Fusion:** horizontal fusion assumes adjacent compatible GEMMs are independent (Q/K/V style). Use `FusionEngine::optimize_with` and `assume_independent_gemms: false` for chained GEMMs. Fused groups are FP32 CUDA-core only.
+- **FlashAttention** is a per-row online-softmax kernel (FP32), not a tiled tensor-core FA2.
+- **Collectives** are host-side reference implementations.
+- **GPU tests** skip silently without a GPU; set `TESSERA_REQUIRE_GPU=1` to make a missing device fail the run.

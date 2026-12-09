@@ -4,6 +4,7 @@ pub mod autotune;
 pub mod cuda_driver;
 
 use std::ffi::{c_void, CStr, CString};
+use std::os::raw::c_char;
 use std::sync::Arc;
 use tessera_backend_ptx::PtxGenerator;
 use tessera_ir::KernelModule;
@@ -34,26 +35,20 @@ impl JITCompiler {
         }
     }
 
-    pub fn compile_and_assemble(&self, module: &KernelModule) -> String {
-        let (optimized, _) = tessera_ir::fusion::FusionEngine::optimize(module);
+    /// Lowers `module` to backend source text (PTX / GLSL / MSL). Every backend's
+    /// `compile` runs the fusion passes itself, so none are run here.
+    /// Only the NVIDIA PTX output can currently be loaded and executed by this
+    /// runtime; the Vulkan / Metal text is codegen-only.
+    pub fn compile_and_assemble(&self, module: &KernelModule) -> Result<String, String> {
         match self.backend {
-            DeviceBackend::NvidiaPtx => {
-                let gen = PtxGenerator::new(self.target_arch);
-                gen.compile(&optimized)
-            }
+            DeviceBackend::NvidiaPtx => PtxGenerator::new(self.target_arch).try_compile(module),
             DeviceBackend::VulkanSpirv => {
-                let gen = tessera_backend_spirv::SpirvGenerator::new();
-                let config = optimized.gemm_config.clone().unwrap_or_default();
-                gen.emit_vulkan_compute_shader(&optimized.name, &config)
+                Ok(tessera_backend_spirv::SpirvGenerator::new().compile(module))
             }
             DeviceBackend::AppleMetal => {
-                let gen = tessera_backend_metal::MetalGenerator::new();
-                let config = optimized.gemm_config.clone().unwrap_or_default();
-                gen.emit_metal_gemm(&optimized.name, &config)
+                Ok(tessera_backend_metal::MetalGenerator::new().compile(module))
             }
-            DeviceBackend::HostCpu => {
-                todo!("Host CPU fallback backend in development")
-            }
+            DeviceBackend::HostCpu => Err("Host CPU fallback backend is not implemented".into()),
         }
     }
 }
@@ -64,6 +59,7 @@ pub fn pad_matrix_2d<T: Copy + Default>(
     cols: usize,
     tile_dim: usize,
 ) -> (Vec<T>, usize, usize) {
+    assert!(tile_dim > 0, "tile_dim must be non-zero");
     let pad_rows = ((rows + tile_dim - 1) / tile_dim) * tile_dim;
     let pad_cols = ((cols + tile_dim - 1) / tile_dim) * tile_dim;
 
@@ -105,7 +101,7 @@ pub struct GpuBuffer {
 }
 
 impl GpuBuffer {
-    pub fn upload<T>(&self, host_data: &[T]) -> Result<(), String> {
+    pub fn upload<T: Copy>(&self, host_data: &[T]) -> Result<(), String> {
         let data_bytes = host_data.len() * std::mem::size_of::<T>();
         if data_bytes > self.bytes {
             return Err("Host data exceeds device buffer allocation".into());
@@ -123,7 +119,7 @@ impl GpuBuffer {
         Ok(())
     }
 
-    pub fn download<T>(&self, host_data: &mut [T]) -> Result<(), String> {
+    pub fn download<T: Copy>(&self, host_data: &mut [T]) -> Result<(), String> {
         let data_bytes = host_data.len() * std::mem::size_of::<T>();
         if data_bytes > self.bytes {
             return Err("Host slice exceeds device buffer size".into());
@@ -192,40 +188,51 @@ impl GpuStream {
         Ok(())
     }
 
-    pub fn upload_async<T>(&self, buffer: &GpuBuffer, host_data: &[T]) -> Result<(), String> {
+    /// # Safety
+    /// The copy completes asynchronously: `host_data` must stay alive and unmodified
+    /// until this stream has been synchronised (`sync`) or an event recorded after
+    /// the copy has completed.
+    pub unsafe fn upload_async<T: Copy>(
+        &self,
+        buffer: &GpuBuffer,
+        host_data: &[T],
+    ) -> Result<(), String> {
         let data_bytes = host_data.len() * std::mem::size_of::<T>();
         if data_bytes > buffer.bytes {
             return Err("Host data exceeds device buffer allocation".into());
         }
-        unsafe {
-            let res = (self.driver.cu_memcpy_htod_async)(
-                buffer.dptr,
-                host_data.as_ptr() as *const c_void,
-                data_bytes,
-                self.stream,
-            );
-            if res != CUDA_SUCCESS {
-                return Err(format!("cuMemcpyHtoDAsync failed with code: {}", res));
-            }
+        let res = (self.driver.cu_memcpy_htod_async)(
+            buffer.dptr,
+            host_data.as_ptr() as *const c_void,
+            data_bytes,
+            self.stream,
+        );
+        if res != CUDA_SUCCESS {
+            return Err(format!("cuMemcpyHtoDAsync failed with code: {}", res));
         }
         Ok(())
     }
 
-    pub fn download_async<T>(&self, buffer: &GpuBuffer, host_data: &mut [T]) -> Result<(), String> {
+    /// # Safety
+    /// The device writes into `host_data` asynchronously: it must stay alive and must
+    /// not be read or moved until this stream has been synchronised.
+    pub unsafe fn download_async<T: Copy>(
+        &self,
+        buffer: &GpuBuffer,
+        host_data: &mut [T],
+    ) -> Result<(), String> {
         let data_bytes = host_data.len() * std::mem::size_of::<T>();
         if data_bytes > buffer.bytes {
             return Err("Host slice exceeds device buffer size".into());
         }
-        unsafe {
-            let res = (self.driver.cu_memcpy_dtoh_async)(
-                host_data.as_mut_ptr() as *mut c_void,
-                buffer.dptr,
-                data_bytes,
-                self.stream,
-            );
-            if res != CUDA_SUCCESS {
-                return Err(format!("cuMemcpyDtoHAsync failed with code: {}", res));
-            }
+        let res = (self.driver.cu_memcpy_dtoh_async)(
+            host_data.as_mut_ptr() as *mut c_void,
+            buffer.dptr,
+            data_bytes,
+            self.stream,
+        );
+        if res != CUDA_SUCCESS {
+            return Err(format!("cuMemcpyDtoHAsync failed with code: {}", res));
         }
         Ok(())
     }
@@ -357,7 +364,7 @@ impl MultiGpuTopology {
                 }
                 let mut name_buf = [0u8; 256];
                 let _ = (driver.cu_device_get_name)(name_buf.as_mut_ptr(), 256, dev);
-                let name = CStr::from_ptr(name_buf.as_ptr() as *const i8)
+                let name = CStr::from_ptr(name_buf.as_ptr() as *const c_char)
                     .to_string_lossy()
                     .to_string();
                 devices.push(DeviceInfo { ordinal: i, name });
@@ -370,11 +377,15 @@ impl MultiGpuTopology {
 pub struct CollectiveComm;
 
 impl CollectiveComm {
-    pub fn all_reduce_sum(buffers: &mut [&mut [f32]]) {
+    /// Host-side reference implementation (no device-to-device traffic).
+    pub fn all_reduce_sum(buffers: &mut [&mut [f32]]) -> Result<(), String> {
         if buffers.is_empty() {
-            return;
+            return Ok(());
         }
         let len = buffers[0].len();
+        if buffers.iter().any(|b| b.len() != len) {
+            return Err("all_reduce_sum: every rank buffer must have the same length".into());
+        }
         for i in 0..len {
             let mut sum = 0.0f32;
             for buf in buffers.iter() {
@@ -384,21 +395,39 @@ impl CollectiveComm {
                 buf[i] = sum;
             }
         }
+        Ok(())
     }
 
-    pub fn broadcast(src: &[f32], dsts: &mut [&mut [f32]]) {
+    pub fn broadcast(src: &[f32], dsts: &mut [&mut [f32]]) -> Result<(), String> {
+        if dsts.iter().any(|d| d.len() != src.len()) {
+            return Err("broadcast: destination length differs from source".into());
+        }
         for dst in dsts.iter_mut() {
             dst.copy_from_slice(src);
         }
+        Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtxOwnership {
+    /// Created with `cuCtxCreate`; destroyed on drop.
+    Created,
+    /// Primary context retained with `cuDevicePrimaryCtxRetain`; released on drop.
+    Primary,
+    /// Already current on this thread (e.g. PyTorch's); left untouched on drop.
+    Borrowed,
 }
 
 pub struct GpuContext {
     pub driver: Arc<CudaDriver>,
-    _device: CUdevice,
+    device: CUdevice,
     pub ctx: CUcontext,
     pub device_name: String,
     pub driver_version: i32,
+    /// Compute capability as `major * 10 + minor` (e.g. 86 for sm_86).
+    pub sm_arch: u32,
+    ownership: CtxOwnership,
 }
 
 impl GpuContext {
@@ -428,9 +457,11 @@ impl GpuContext {
 
             let mut name_buf = [0u8; 256];
             let _ = (driver.cu_device_get_name)(name_buf.as_mut_ptr(), 256, device);
-            let device_name = CStr::from_ptr(name_buf.as_ptr() as *const i8)
+            let device_name = CStr::from_ptr(name_buf.as_ptr() as *const c_char)
                 .to_string_lossy()
                 .to_string();
+
+            let sm_arch = Self::query_sm_arch(&driver, device)?;
 
             let mut ctx: CUcontext = std::ptr::null_mut();
             let res = (driver.cu_ctx_create)(&mut ctx, 0, device);
@@ -440,12 +471,96 @@ impl GpuContext {
 
             Ok(Self {
                 driver,
-                _device: device,
+                device,
                 ctx,
                 device_name,
                 driver_version: version,
+                sm_arch,
+                ownership: CtxOwnership::Created,
             })
         }
+    }
+
+    unsafe fn query_sm_arch(driver: &CudaDriver, device: CUdevice) -> Result<u32, String> {
+        let (mut major, mut minor) = (0i32, 0i32);
+        let r1 = (driver.cu_device_get_attribute)(
+            &mut major,
+            cuda_driver::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            device,
+        );
+        let r2 = (driver.cu_device_get_attribute)(
+            &mut minor,
+            cuda_driver::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+            device,
+        );
+        if r1 != CUDA_SUCCESS || r2 != CUDA_SUCCESS {
+            return Err(format!(
+                "cuDeviceGetAttribute(compute capability) failed: {} / {}",
+                r1, r2
+            ));
+        }
+        Ok((major * 10 + minor) as u32)
+    }
+
+    /// Joins the CUDA context that is already current on this thread (this is what
+    /// PyTorch & co. use), or retains device 0's primary context and makes it
+    /// current. Required whenever raw device pointers owned by another framework
+    /// are passed in: allocations belong to a context, so a freshly created
+    /// context cannot dereference them.
+    pub fn init_current() -> Result<Self, String> {
+        let driver = Arc::new(CudaDriver::load()?);
+        unsafe {
+            let res = (driver.cu_init)(0);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuInit failed with error code: {}", res));
+            }
+            let mut version: i32 = 0;
+            let _ = (driver.cu_driver_get_version)(&mut version);
+
+            let mut ctx: CUcontext = std::ptr::null_mut();
+            let _ = (driver.cu_ctx_get_current)(&mut ctx);
+            let mut ownership = CtxOwnership::Borrowed;
+            let mut device: CUdevice = 0;
+            let res = (driver.cu_device_get)(&mut device, 0);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuDeviceGet failed for ordinal 0: code {}", res));
+            }
+            if ctx.is_null() {
+                let res = (driver.cu_device_primary_ctx_retain)(&mut ctx, device);
+                if res != CUDA_SUCCESS {
+                    return Err(format!("cuDevicePrimaryCtxRetain failed: code {}", res));
+                }
+                let res = (driver.cu_ctx_set_current)(ctx);
+                if res != CUDA_SUCCESS {
+                    let _ = (driver.cu_device_primary_ctx_release)(device);
+                    return Err(format!("cuCtxSetCurrent failed: code {}", res));
+                }
+                ownership = CtxOwnership::Primary;
+            }
+
+            let mut name_buf = [0u8; 256];
+            let _ = (driver.cu_device_get_name)(name_buf.as_mut_ptr(), 256, device);
+            let device_name = CStr::from_ptr(name_buf.as_ptr() as *const c_char)
+                .to_string_lossy()
+                .to_string();
+            let sm_arch = Self::query_sm_arch(&driver, device)?;
+
+            Ok(Self {
+                driver,
+                device,
+                ctx,
+                device_name,
+                driver_version: version,
+                sm_arch,
+                ownership,
+            })
+        }
+    }
+
+    /// The PTX `.target` to emit for this device. The generated PTX uses ISA 8.x
+    /// features only up to Hopper, so newer GPUs JIT forward from sm_90.
+    pub fn ptx_target_sm(&self) -> u32 {
+        self.sm_arch.min(90)
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<GpuBuffer, String> {
@@ -493,7 +608,7 @@ impl GpuContext {
                 option_values.as_mut_ptr(),
             );
             if res != CUDA_SUCCESS {
-                let err_str = CStr::from_ptr(error_log.as_ptr() as *const i8).to_string_lossy();
+                let err_str = CStr::from_ptr(error_log.as_ptr() as *const c_char).to_string_lossy();
                 return Err(format!(
                     "cuModuleLoadDataEx failed (code: {}): {}",
                     res, err_str
@@ -501,8 +616,10 @@ impl GpuContext {
             }
         }
         Ok(GpuModule {
-            driver: Arc::clone(&self.driver),
-            module,
+            handle: Arc::new(ModuleHandle {
+                driver: Arc::clone(&self.driver),
+                module,
+            }),
         })
     }
 
@@ -520,16 +637,36 @@ impl GpuContext {
 impl Drop for GpuContext {
     fn drop(&mut self) {
         unsafe {
-            if !self.ctx.is_null() {
-                let _ = (self.driver.cu_ctx_destroy)(self.ctx);
+            match self.ownership {
+                CtxOwnership::Created => {
+                    if !self.ctx.is_null() {
+                        let _ = (self.driver.cu_ctx_destroy)(self.ctx);
+                    }
+                }
+                CtxOwnership::Primary => {
+                    let _ = (self.driver.cu_device_primary_ctx_release)(self.device);
+                }
+                CtxOwnership::Borrowed => {}
             }
         }
     }
 }
 
-pub struct GpuModule {
+struct ModuleHandle {
     driver: Arc<CudaDriver>,
     module: CUmodule,
+}
+
+impl Drop for ModuleHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.driver.cu_module_unload)(self.module);
+        }
+    }
+}
+
+pub struct GpuModule {
+    handle: Arc<ModuleHandle>,
 }
 
 impl GpuModule {
@@ -537,9 +674,9 @@ impl GpuModule {
         let c_name = CString::new(name).map_err(|e| e.to_string())?;
         let mut func: CUfunction = std::ptr::null_mut();
         unsafe {
-            let res = (self.driver.cu_module_get_function)(
+            let res = (self.handle.driver.cu_module_get_function)(
                 &mut func,
-                self.module,
+                self.handle.module,
                 c_name.as_ptr() as *const u8,
             );
             if res != CUDA_SUCCESS {
@@ -550,23 +687,18 @@ impl GpuModule {
             }
         }
         Ok(GpuKernel {
-            driver: Arc::clone(&self.driver),
+            driver: Arc::clone(&self.handle.driver),
             func,
+            _module: Arc::clone(&self.handle),
         })
-    }
-}
-
-impl Drop for GpuModule {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = (self.driver.cu_module_unload)(self.module);
-        }
     }
 }
 
 pub struct GpuKernel {
     driver: Arc<CudaDriver>,
     pub func: CUfunction,
+    /// Keeps the owning module loaded for as long as the kernel handle exists.
+    _module: Arc<ModuleHandle>,
 }
 
 impl GpuKernel {

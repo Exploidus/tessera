@@ -31,7 +31,14 @@ fn device_info(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 }
 
 #[pyfunction]
-fn compile_ptx(name: &str, block_m: usize, block_n: usize, block_k: usize) -> PyResult<String> {
+#[pyo3(signature = (name, block_m, block_n, block_k, target_sm=86))]
+fn compile_ptx(
+    name: &str,
+    block_m: usize,
+    block_n: usize,
+    block_k: usize,
+    target_sm: u32,
+) -> PyResult<String> {
     let config = GemmConfig {
         block_m,
         block_n,
@@ -47,7 +54,7 @@ fn compile_ptx(name: &str, block_m: usize, block_n: usize, block_k: usize) -> Py
         use_tensor_cores: false,
         activation: Activation::None,
     };
-    let gen = PtxGenerator::new(86);
+    let gen = PtxGenerator::new(target_sm);
     Ok(gen.emit_tiled_gemm(name, &config))
 }
 
@@ -76,10 +83,10 @@ fn matmul(
     k: u32,
     activation: Option<&str>,
 ) -> PyResult<Vec<f32>> {
-    if a.len() != (m * k) as usize {
+    if a.len() != (m as usize) * (k as usize) {
         return Err(PyRuntimeError::new_err("Matrix A size mismatch"));
     }
-    if b.len() != (k * n) as usize {
+    if b.len() != (k as usize) * (n as usize) {
         return Err(PyRuntimeError::new_err("Matrix B size mismatch"));
     }
 
@@ -109,7 +116,7 @@ fn matmul(
         activation: act,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx_code = ptx_gen.emit_tiled_gemm(kernel_name, &config);
     let module = gpu
         .load_ptx(&ptx_code)
@@ -120,7 +127,7 @@ fn matmul(
 
     let a_bytes = a.len() * 4;
     let b_bytes = b.len() * 4;
-    let c_elements = (m * n) as usize;
+    let c_elements = (m as usize) * (n as usize);
     let c_bytes = c_elements * 4;
 
     let d_a = gpu.alloc(a_bytes).map_err(|e| PyRuntimeError::new_err(e))?;
@@ -177,6 +184,14 @@ fn matmul_tensor_core(
     n: u32,
     k: u32,
 ) -> PyResult<Vec<f32>> {
+    if m % 16 != 0 || n % 16 != 0 || k % 16 != 0 {
+        return Err(PyRuntimeError::new_err(
+            "matmul_tensor_core requires m, n and k to be multiples of 16",
+        ));
+    }
+    if a_u16.len() != (m as usize) * (k as usize) || b_u16.len() != (k as usize) * (n as usize) {
+        return Err(PyRuntimeError::new_err("Matrix shape mismatch for tensor-core GEMM"));
+    }
     let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_wmma_gemm";
     let config = GemmConfig {
@@ -195,7 +210,7 @@ fn matmul_tensor_core(
         activation: Activation::None,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx_code = ptx_gen.emit_tensor_core_gemm(kernel_name, &config);
     let module = gpu
         .load_ptx(&ptx_code)
@@ -204,7 +219,7 @@ fn matmul_tensor_core(
         .get_kernel(kernel_name)
         .map_err(|e| PyRuntimeError::new_err(e))?;
 
-    let c_elements = (m * n) as usize;
+    let c_elements = (m as usize) * (n as usize);
     let d_a = gpu
         .alloc(a_u16.len() * 2)
         .map_err(|e| PyRuntimeError::new_err(e))?;
@@ -267,7 +282,7 @@ fn rmsnorm(
         eps,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx = ptx_gen.emit_rmsnorm(kernel_name, &config);
     let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel = module
@@ -331,7 +346,7 @@ fn swiglu(_py: Python<'_>, x: Vec<f32>, gate: Vec<f32>) -> PyResult<Vec<f32>> {
         num_elements: n as usize,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx = ptx_gen.emit_swiglu(kernel_name, &config);
     let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel = module
@@ -408,7 +423,7 @@ fn bench_gemm(
     let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_bench_gemm";
     let config = GemmConfig::default();
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx_code = ptx_gen.emit_tiled_gemm(kernel_name, &config);
     let module = gpu
         .load_ptx(&ptx_code)
@@ -505,7 +520,7 @@ fn bench_tensor_core(
         use_tensor_cores: true,
         activation: Activation::None,
     };
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx_code = ptx_gen.emit_tensor_core_gemm(kernel_name, &config);
     let module = gpu
         .load_ptx(&ptx_code)
@@ -608,7 +623,7 @@ fn matmul_arbitrary(
         activation: Activation::None,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx_code = ptx_gen.emit_tiled_gemm(kernel_name, &config);
     let module = gpu
         .load_ptx(&ptx_code)
@@ -689,12 +704,16 @@ fn test_async_streams(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         .map_err(|e| PyRuntimeError::new_err(e))?;
 
     // Async concurrent transfers on two independent streams
-    stream1
-        .upload_async(&d_buf1, &host_data)
-        .map_err(|e| PyRuntimeError::new_err(e))?;
-    stream2
-        .upload_async(&d_buf2, &host_data)
-        .map_err(|e| PyRuntimeError::new_err(e))?;
+    // SAFETY: `host_data` outlives both copies; both streams are synchronised below
+    // before it is dropped.
+    unsafe {
+        stream1
+            .upload_async(&d_buf1, &host_data)
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+        stream2
+            .upload_async(&d_buf2, &host_data)
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+    }
 
     event_end
         .record(&stream1)
@@ -740,7 +759,9 @@ fn collective_all_reduce(_py: Python<'_>, rank_data: Vec<Vec<f32>>) -> PyResult<
     }
     let mut copy = rank_data;
     let mut slice_refs: Vec<&mut [f32]> = copy.iter_mut().map(|v| v.as_mut_slice()).collect();
-    tessera_runtime::CollectiveComm::all_reduce_sum(&mut slice_refs);
+    tessera_runtime::CollectiveComm::all_reduce_sum(&mut slice_refs)
+        .map_err(|e| PyRuntimeError::new_err(e))?;
+    drop(slice_refs);
     Ok(copy)
 }
 
@@ -794,10 +815,18 @@ fn matmul_ptr(
         "swish" => Activation::Swish,
         _ => Activation::None,
     };
-    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
-    let ptx_gen = PtxGenerator::new(86);
+    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
 
-    let use_tc = use_tensor_cores.unwrap_or(false) && (m % 16 == 0 && n % 16 == 0 && k % 16 == 0);
+    let want_tc = use_tensor_cores.unwrap_or(false);
+    if want_tc && !(m % 16 == 0 && n % 16 == 0 && k % 16 == 0) {
+        // The pointers hold FP16 data: falling back to the FP32 kernel would read
+        // them with the wrong element size.
+        return Err(PyRuntimeError::new_err(
+            "tensor-core (FP16) matmul_ptr requires m, n and k to be multiples of 16",
+        ));
+    }
+    let use_tc = want_tc;
     let (ptx_code, kernel_name, grid_dim, block_dim) = if use_tc {
         let kernel_name = "tessera_tc_gemm_ptr";
         let use_mw = m >= 64 && n >= 64 && m % 64 == 0 && n % 64 == 0;
@@ -891,8 +920,8 @@ fn flash_attention_ptr(
             "Null CUDA pointer passed to flash_attention_ptr",
         ));
     }
-    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
-    let ptx_gen = PtxGenerator::new(86);
+    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let kernel_name = "tessera_flash_attention_ptr";
 
     let config = FlashAttentionConfig {
@@ -946,7 +975,7 @@ fn rmsnorm_ptr(
             "Null CUDA pointer passed to rmsnorm_ptr",
         ));
     }
-    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
+    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_rmsnorm_ptr";
     let config = RMSNormConfig {
         num_rows: num_rows as usize,
@@ -954,7 +983,7 @@ fn rmsnorm_ptr(
         eps: eps.unwrap_or(1e-5),
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx = ptx_gen.emit_rmsnorm(kernel_name, &config);
     let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel = module
@@ -993,13 +1022,13 @@ fn swiglu_ptr(
             "Null CUDA pointer passed to swiglu_ptr",
         ));
     }
-    let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
+    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_swiglu_ptr";
     let config = SwiGLUConfig {
         num_elements: n as usize,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx = ptx_gen.emit_swiglu(kernel_name, &config);
     let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel = module

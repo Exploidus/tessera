@@ -211,10 +211,45 @@ impl MetalGenerator {
         msl
     }
 
+    /// MSL function decoding one FP8 byte (E4M3 / E5M2) into a float.
+    fn msl_fp8_decoder(name: &str, dtype: DType) -> String {
+        let (eb, mb, bias) = dtype.fp8_layout().unwrap_or((4, 3, 7));
+        let special = if dtype == DType::F8E5M2 {
+            "    if (e == 31u) r = (m == 0u) ? INFINITY : NAN;\n"
+        } else {
+            "    if (e == 15u && m == 7u) r = NAN;\n"
+        };
+        format!(
+            "float {name}(uint v) {{\n\
+             \x20   uint sgn = (v >> 7u) & 1u;\n\
+             \x20   uint e = (v >> {mb}u) & {emask}u;\n\
+             \x20   uint m = v & {mmask}u;\n\
+             \x20   float r;\n\
+             \x20   if (e == 0u) r = float(m) * exp2(float({sub}));\n\
+             \x20   else r = (1.0f + float(m) / {mden}.0f) * exp2(float(int(e) - {bias}));\n\
+             {special}\
+             \x20   return sgn == 1u ? -r : r;\n\
+             }}\n\n",
+            emask = (1u32 << eb) - 1,
+            mmask = (1u32 << mb) - 1,
+            sub = 1 - bias - mb as i32,
+            mden = 1u32 << mb,
+        )
+    }
+
     pub fn emit_metal_quantized_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
         let is_int4 = config.a_dtype == DType::I4;
         let mut msl = String::with_capacity(1536);
         msl.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+        if !is_int4 {
+            msl.push_str(&Self::msl_fp8_decoder("fp8_decode_a", config.a_dtype));
+            let b_dt = if config.b_dtype.fp8_layout().is_some() {
+                config.b_dtype
+            } else {
+                config.a_dtype
+            };
+            msl.push_str(&Self::msl_fp8_decoder("fp8_decode_b", b_dt));
+        }
         msl.push_str(&format!(
             "kernel void {}(\n\
             device const uint* A [[buffer(0)]],\n\
@@ -241,9 +276,9 @@ impl MetalGenerator {
             msl.push_str("        uint pa = A[(gid.y * dims.z + k) >> 2];\n");
             msl.push_str("        uint pb = B[(gid.x * dims.z + k) >> 2];\n");
             msl.push_str("        for (uint s = 0; s < 4; ++s) {\n");
-            msl.push_str("            int qa = int(pa << (24 - s * 8)) >> 24;\n");
-            msl.push_str("            int qb = int(pb << (24 - s * 8)) >> 24;\n");
-            msl.push_str("            acc += float(qa * qb) * 0.015625f;\n");
+            msl.push_str("            uint qa = (pa >> (s * 8)) & 0xFFu;\n");
+            msl.push_str("            uint qb = (pb >> (s * 8)) & 0xFFu;\n");
+            msl.push_str("            acc += fp8_decode_a(qa) * fp8_decode_b(qb);\n");
             msl.push_str("        }\n");
             msl.push_str("    }\n");
         }
@@ -334,7 +369,8 @@ mod tests {
             ..GemmConfig::default()
         };
         let fp8 = gen.emit_metal_quantized_gemm("mtl_fp8", &q_cfg);
-        assert!(fp8.contains("0.015625f"));
+        assert!(fp8.contains("fp8_decode_a"));
+        assert!(fp8.contains("fp8_decode_b"));
 
         let mut mod_fa = KernelModule::new("mtl_fa");
         mod_fa

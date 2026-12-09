@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         activation: Activation::None,
     };
 
-    let ptx_gen = PtxGenerator::new(86);
+    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
     let ptx_code = ptx_gen.emit_tiled_gemm(kernel_name, &config);
 
     let start_jit = Instant::now();

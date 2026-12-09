@@ -162,6 +162,32 @@ impl SpirvGenerator {
         code
     }
 
+    /// GLSL function decoding one FP8 byte (E4M3 / E5M2) into a float.
+    fn glsl_fp8_decoder(name: &str, dtype: DType) -> String {
+        let (eb, mb, bias) = dtype.fp8_layout().unwrap_or((4, 3, 7));
+        let special = if dtype == DType::F8E5M2 {
+            "    if (e == 31u) r = uintBitsToFloat(m == 0u ? 0x7f800000u : 0x7fc00000u);\n"
+        } else {
+            "    if (e == 15u && m == 7u) r = uintBitsToFloat(0x7fc00000u);\n"
+        };
+        format!(
+            "float {name}(uint v) {{\n\
+             \x20   uint sgn = (v >> 7u) & 1u;\n\
+             \x20   uint e = (v >> {mb}u) & {emask}u;\n\
+             \x20   uint m = v & {mmask}u;\n\
+             \x20   float r;\n\
+             \x20   if (e == 0u) r = float(m) * exp2(float({sub}));\n\
+             \x20   else r = (1.0 + float(m) / {mden}.0) * exp2(float(int(e) - {bias}));\n\
+             {special}\
+             \x20   return sgn == 1u ? -r : r;\n\
+             }}\n\n",
+            emask = (1u32 << eb) - 1,
+            mmask = (1u32 << mb) - 1,
+            sub = 1 - bias - mb as i32,
+            mden = 1u32 << mb,
+        )
+    }
+
     pub fn emit_vulkan_quantized_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
         let is_int4 = config.a_dtype == DType::I4;
         let mut code = String::with_capacity(2048);
@@ -179,6 +205,15 @@ impl SpirvGenerator {
         code.push_str(
             "layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n",
         );
+        if !is_int4 {
+            code.push_str(&Self::glsl_fp8_decoder("fp8_decode_a", config.a_dtype));
+            let b_dt = if config.b_dtype.fp8_layout().is_some() {
+                config.b_dtype
+            } else {
+                config.a_dtype
+            };
+            code.push_str(&Self::glsl_fp8_decoder("fp8_decode_b", b_dt));
+        }
         code.push_str(&format!(
             "void main() /* {} ({:?}) */ {{\n",
             kernel_name, config.a_dtype
@@ -202,9 +237,9 @@ impl SpirvGenerator {
             code.push_str("        uint pa = a_packed[(row * dims.k + k_idx) >> 2];\n");
             code.push_str("        uint pb = b_packed[(col * dims.k + k_idx) >> 2];\n");
             code.push_str("        for (uint s = 0u; s < 4u; ++s) {\n");
-            code.push_str("            int qa = bitfieldExtract(int(pa), int(s * 8u), 8);\n");
-            code.push_str("            int qb = bitfieldExtract(int(pb), int(s * 8u), 8);\n");
-            code.push_str("            acc += float(qa) * float(qb) * 0.015625;\n");
+            code.push_str("            uint qa = bitfieldExtract(pa, int(s * 8u), 8);\n");
+            code.push_str("            uint qb = bitfieldExtract(pb, int(s * 8u), 8);\n");
+            code.push_str("            acc += fp8_decode_a(qa) * fp8_decode_b(qb);\n");
             code.push_str("        }\n");
             code.push_str("    }\n");
         }
@@ -285,40 +320,40 @@ impl SpirvGenerator {
         code
     }
 
+    /// Emits a *structurally valid* SPIR-V 1.5 module containing an empty compute
+    /// entry point (`main`, LocalSize 16x16x1). This is a placeholder: the kernel body
+    /// is NOT lowered from `_module`. Use the GLSL emitters (`emit_vulkan_*`) with
+    /// glslang / naga for real shaders.
     pub fn emit_spirv_binary(&self, _module: &KernelModule) -> Vec<u32> {
-        let mut words = Vec::new();
-        words.push(SPIRV_MAGIC);
-        words.push(SPIRV_VERSION_1_5);
-        words.push(TESSERA_GENERATOR_ID);
-        words.push(100);
-        words.push(0);
-
-        // OpCapability Shader
-        words.push((2 << 16) | 17);
-        words.push(1);
-
-        // OpMemoryModel Logical GLSL450
-        words.push((3 << 16) | 14);
-        words.push(0);
-        words.push(1);
-
-        // OpEntryPoint GLCompute
-        words.push((6 << 16) | 15);
-        words.push(5);
-        words.push(1);
-        words.push(0x6e69616d); // "main"
-        words.push(0x00000000);
-        words.push(0);
-
-        // OpExecutionMode LocalSize 16 16 1
-        words.push((6 << 16) | 16);
-        words.push(1);
-        words.push(17);
-        words.push(self.tile_dim as u32);
-        words.push(self.tile_dim as u32);
-        words.push(1);
-
-        words
+        const MAIN: u32 = 1;
+        const T_VOID: u32 = 2;
+        const T_FN: u32 = 3;
+        const LABEL: u32 = 4;
+        let mut w = vec![
+            SPIRV_MAGIC,
+            SPIRV_VERSION_1_5,
+            TESSERA_GENERATOR_ID,
+            5, // id bound
+            0, // schema
+        ];
+        w.extend([(2 << 16) | 17, 1]); // OpCapability Shader
+        w.extend([(3 << 16) | 14, 0, 1]); // OpMemoryModel Logical GLSL450
+        w.extend([(5 << 16) | 15, 5, MAIN, 0x6e69_616d, 0]); // OpEntryPoint GLCompute %main "main"
+        w.extend([
+            (6 << 16) | 16,
+            MAIN,
+            17, // LocalSize
+            self.tile_dim as u32,
+            self.tile_dim as u32,
+            1,
+        ]);
+        w.extend([(2 << 16) | 19, T_VOID]); // %void = OpTypeVoid
+        w.extend([(3 << 16) | 33, T_FN, T_VOID]); // %fn = OpTypeFunction %void
+        w.extend([(5 << 16) | 54, T_VOID, MAIN, 0, T_FN]); // %main = OpFunction
+        w.extend([(2 << 16) | 248, LABEL]); // OpLabel
+        w.push((1 << 16) | 253); // OpReturn
+        w.push((1 << 16) | 56); // OpFunctionEnd
+        w
     }
 }
 
@@ -352,6 +387,40 @@ mod tests {
         assert_eq!(binary[0], SPIRV_MAGIC);
         assert_eq!(binary[1], SPIRV_VERSION_1_5);
         assert_eq!(binary[2], TESSERA_GENERATOR_ID);
+    }
+
+    #[test]
+    fn test_spirv_binary_instruction_stream_is_well_formed() {
+        let words = SpirvGenerator::new().emit_spirv_binary(&KernelModule::new("t"));
+        let bound = words[3];
+        let mut i = 5;
+        let mut max_id = 0;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            assert!(wc >= 1 && i + wc <= words.len(), "bad word count at {i}");
+            i += wc;
+        }
+        assert_eq!(i, words.len());
+        for w in &words[5..] {
+            if *w < bound {
+                max_id = max_id.max(*w);
+            }
+        }
+        assert!(max_id < bound);
+        assert_eq!(*words.last().unwrap(), (1 << 16) | 56); // OpFunctionEnd
+    }
+
+    #[test]
+    fn test_vulkan_fp8_is_decoded_not_treated_as_int8() {
+        let cfg = GemmConfig {
+            a_dtype: DType::F8E4M3,
+            b_dtype: DType::F8E4M3,
+            ..GemmConfig::default()
+        };
+        let code = SpirvGenerator::new().emit_vulkan_quantized_gemm("vk_fp8", &cfg);
+        assert!(code.contains("float fp8_decode_a(uint v)"));
+        assert!(code.contains("fp8_decode_a(qa) * fp8_decode_b(qb)"));
+        assert!(!code.contains("0.015625"));
     }
 
     #[test]

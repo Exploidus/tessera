@@ -20,18 +20,20 @@ pub const CU_EVENT_DEFAULT: u32 = 0;
 pub const CU_EVENT_BLOCKING_SYNC: u32 = 1;
 pub const CU_EVENT_DISABLE_TIMING: u32 = 2;
 
+pub type CUdevice_attribute = i32;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: CUdevice_attribute = 75;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: CUdevice_attribute = 76;
+
 #[cfg(windows)]
 extern "system" {
     fn LoadLibraryA(lpLibFileName: *const u8) -> *mut c_void;
     fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
-    fn FreeLibrary(hModule: *mut c_void) -> i32;
 }
 
 #[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> i32;
 }
 
 pub struct CudaDriver {
@@ -46,6 +48,16 @@ pub struct CudaDriver {
         unsafe extern "system" fn(pctx: *mut CUcontext, flags: u32, dev: CUdevice) -> CUresult,
     pub cu_ctx_destroy: unsafe extern "system" fn(ctx: CUcontext) -> CUresult,
     pub cu_ctx_sync: unsafe extern "system" fn() -> CUresult,
+    pub cu_ctx_get_current: unsafe extern "system" fn(pctx: *mut CUcontext) -> CUresult,
+    pub cu_ctx_set_current: unsafe extern "system" fn(ctx: CUcontext) -> CUresult,
+    pub cu_device_primary_ctx_retain:
+        unsafe extern "system" fn(pctx: *mut CUcontext, dev: CUdevice) -> CUresult,
+    pub cu_device_primary_ctx_release: unsafe extern "system" fn(dev: CUdevice) -> CUresult,
+    pub cu_device_get_attribute: unsafe extern "system" fn(
+        pi: *mut i32,
+        attrib: CUdevice_attribute,
+        dev: CUdevice,
+    ) -> CUresult,
     pub cu_module_load_data:
         unsafe extern "system" fn(module: *mut CUmodule, image: *const c_void) -> CUresult,
     pub cu_module_load_data_ex: unsafe extern "system" fn(
@@ -176,6 +188,11 @@ impl CudaDriver {
                 cu_ctx_create: sym!("cuCtxCreate_v2"),
                 cu_ctx_destroy: sym!("cuCtxDestroy_v2"),
                 cu_ctx_sync: sym!("cuCtxSynchronize"),
+                cu_ctx_get_current: sym!("cuCtxGetCurrent"),
+                cu_ctx_set_current: sym!("cuCtxSetCurrent"),
+                cu_device_primary_ctx_retain: sym!("cuDevicePrimaryCtxRetain"),
+                cu_device_primary_ctx_release: sym!("cuDevicePrimaryCtxRelease_v2"),
+                cu_device_get_attribute: sym!("cuDeviceGetAttribute"),
                 cu_module_load_data: sym!("cuModuleLoadData"),
                 cu_module_load_data_ex: sym!("cuModuleLoadDataEx"),
                 cu_module_get_function: sym!("cuModuleGetFunction"),

@@ -12,27 +12,101 @@ impl PtxGenerator {
         Self { target_sm }
     }
 
+    /// Lowers a module to PTX. Panics with a descriptive message if the module
+    /// cannot be lowered; use [`PtxGenerator::try_compile`] to get a `Result`.
     pub fn compile(&self, module: &KernelModule) -> String {
+        match self.try_compile(module) {
+            Ok(ptx) => ptx,
+            Err(e) => panic!("tessera PTX compile failed: {e}"),
+        }
+    }
+
+    pub fn try_compile(&self, module: &KernelModule) -> Result<String, String> {
         let (optimized, _) = FusionEngine::optimize(module);
         if let Some(fa_cfg) = optimized.ops.iter().find_map(|op| match op {
             TileOp::FlashAttention(cfg) => Some(cfg),
             _ => None,
         }) {
-            return self.emit_flash_attention(&optimized.name, fa_cfg);
+            return Ok(self.emit_flash_attention(&optimized.name, fa_cfg));
+        }
+        if let Some(cfg) = optimized.ops.iter().find_map(|op| match op {
+            TileOp::RMSNorm(cfg) => Some(cfg),
+            _ => None,
+        }) {
+            return Ok(self.emit_rmsnorm(&optimized.name, cfg));
+        }
+        if let Some(cfg) = optimized.ops.iter().find_map(|op| match op {
+            TileOp::SwiGLU(cfg) => Some(cfg),
+            _ => None,
+        }) {
+            return Ok(self.emit_swiglu(&optimized.name, cfg));
         }
         for op in &optimized.ops {
             if let TileOp::FusedHorizontal(group) = op {
                 if let Some(TileOp::TileMatMul(cfg)) = group.first() {
-                    return self.emit_batched_tiled_gemm(&optimized.name, cfg);
+                    let all_f32 = cfg.a_dtype == DType::F32
+                        && cfg.b_dtype == DType::F32
+                        && cfg.c_dtype == DType::F32;
+                    if cfg.use_tensor_cores || !all_f32 {
+                        return Err(
+                            "horizontally fused GEMM groups are only implemented for FP32 \
+                             CUDA-core GEMM; disable horizontal fusion for tensor-core or \
+                             mixed-precision configs"
+                                .into(),
+                        );
+                    }
+                    return Ok(self.emit_batched_tiled_gemm(&optimized.name, cfg));
                 }
             }
         }
-        let config = optimized.gemm_config.clone().unwrap_or_default();
-        if config.use_tensor_cores {
+        let config = optimized.gemm_config.clone().ok_or_else(|| {
+            format!(
+                "module '{}' contains no lowerable op (GEMM, RMSNorm, SwiGLU or FlashAttention)",
+                optimized.name
+            )
+        })?;
+        Ok(if config.use_tensor_cores {
             self.emit_tensor_core_gemm(&optimized.name, &config)
         } else {
             self.emit_tiled_gemm(&optimized.name, &config)
+        })
+    }
+
+    /// Fused epilogue activation applied in-register to every accumulator in `regs`.
+    /// `tmp` must be a declared `.f32` scratch register. GELU uses the usual
+    /// `x * sigmoid(1.702 * x)` approximation (same as the Vulkan / Metal backends).
+    /// NOTE: `ex2.approx` is base-2, so the exponent is pre-multiplied by log2(e).
+    fn emit_activation(ptx: &mut String, regs: &[String], tmp: &str, act: Activation) {
+        for r in regs {
+            match act {
+                Activation::None => {}
+                Activation::ReLU => {
+                    ptx.push_str(&format!("    max.f32 {r}, {r}, 0f00000000;\n"));
+                }
+                Activation::GELU => {
+                    // tmp = 1 / (1 + 2^(-1.702 * log2(e) * x)); r *= tmp
+                    ptx.push_str(&format!("    mul.f32 {tmp}, {r}, 0fC01D265F;\n"));
+                    Self::emit_sigmoid_tail(ptx, tmp);
+                    ptx.push_str(&format!("    mul.f32 {r}, {r}, {tmp};\n"));
+                }
+                Activation::Sigmoid => {
+                    ptx.push_str(&format!("    mul.f32 {tmp}, {r}, 0fBFB8AA3B;\n"));
+                    Self::emit_sigmoid_tail(ptx, tmp);
+                    ptx.push_str(&format!("    mov.f32 {r}, {tmp};\n"));
+                }
+                Activation::Swish => {
+                    ptx.push_str(&format!("    mul.f32 {tmp}, {r}, 0fBFB8AA3B;\n"));
+                    Self::emit_sigmoid_tail(ptx, tmp);
+                    ptx.push_str(&format!("    mul.f32 {r}, {r}, {tmp};\n"));
+                }
+            }
         }
+    }
+
+    fn emit_sigmoid_tail(ptx: &mut String, tmp: &str) {
+        ptx.push_str(&format!("    ex2.approx.f32 {tmp}, {tmp};\n"));
+        ptx.push_str(&format!("    add.f32 {tmp}, {tmp}, 0f3F800000;\n"));
+        ptx.push_str(&format!("    rcp.approx.f32 {tmp}, {tmp};\n"));
     }
 
     pub fn emit_tensor_core_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
@@ -40,6 +114,9 @@ impl PtxGenerator {
             DType::F8E4M3 | DType::F8E5M2 => self.emit_fp8_tensor_core_gemm(kernel_name, config),
             DType::I4 => self.emit_int4_tensor_core_gemm(kernel_name, config),
             _ => {
+                if config.a_dtype == DType::BF16 || config.b_dtype == DType::BF16 {
+                    panic!("BF16 tensor-core GEMM is not implemented (kernels are FP16-only)");
+                }
                 if self.target_sm >= 80 {
                     return self.emit_async_tensor_core_gemm(kernel_name, config);
                 }
@@ -49,6 +126,11 @@ impl PtxGenerator {
     }
 
     pub fn emit_fp8_tensor_core_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        assert!(
+            self.target_sm >= 89,
+            "FP8 tensor-core GEMM needs sm_89+ (Ada/Hopper), got sm_{}",
+            self.target_sm
+        );
         let a_ty = config.a_dtype.ptx_type_str();
         let b_ty = if matches!(config.b_dtype, DType::F8E4M3 | DType::F8E5M2) {
             config.b_dtype.ptx_type_str()
@@ -57,7 +139,7 @@ impl PtxGenerator {
         };
 
         let mut ptx = String::with_capacity(4096);
-        ptx.push_str(".version 8.0\n");
+        ptx.push_str(".version 8.4\n"); // e4m3/e5m2 mma.sync needs PTX ISA 8.4
         ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
         ptx.push_str(".address_size 64\n\n");
 
@@ -74,6 +156,7 @@ impl PtxGenerator {
         ptx.push_str("    .reg .b32 %a<4>;\n");
         ptx.push_str("    .reg .b32 %b<2>;\n");
         ptx.push_str("    .reg .f32 %c<4>;\n");
+        ptx.push_str("    .reg .f32 %act_t;\n");
         ptx.push_str("    .reg .pred %p<4>;\n");
         ptx.push_str("    .reg .b32 %r<24>;\n");
         ptx.push_str("    .reg .b64 %rd<16>;\n\n");
@@ -110,12 +193,13 @@ impl PtxGenerator {
         ptx.push_str("    mad.lo.u32 %r15, %r13, %r3, %r14;\n");
         ptx.push_str("    cvt.u64.u32 %rd4, %r15;\n");
         ptx.push_str("    add.u64 %rd5, %rd1, %rd4;\n");
+        // a0:(g, k_lo)  a1:(g+8, k_lo)  a2:(g, k_lo+16)  a3:(g+8, k_lo+16)
         ptx.push_str("    ld.global.u32 %a0, [%rd5];\n");
         ptx.push_str("    add.u64 %rd6, %rd5, 16;\n");
-        ptx.push_str("    ld.global.u32 %a1, [%rd6];\n");
+        ptx.push_str("    ld.global.u32 %a2, [%rd6];\n");
         ptx.push_str("    mul.wide.u32 %rd7, %r3, 8;\n");
         ptx.push_str("    add.u64 %rd8, %rd5, %rd7;\n");
-        ptx.push_str("    ld.global.u32 %a2, [%rd8];\n");
+        ptx.push_str("    ld.global.u32 %a1, [%rd8];\n");
         ptx.push_str("    add.u64 %rd9, %rd8, 16;\n");
         ptx.push_str("    ld.global.u32 %a3, [%rd9];\n\n");
 
@@ -133,22 +217,14 @@ impl PtxGenerator {
                 "    mma.sync.aligned.m16n8k32.row.col.f32.{}.{}.f32 {{%c0, %c1, %c2, %c3}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%c0, %c1, %c2, %c3}};\n\n",
                 a_ty, b_ty
             ));
-        } else {
-            // Pre-Ada fallback: byte-unpack to s32/f32 dot product approximation
-            ptx.push_str("    dp4a.s32.s32 %c0, %a0, %b0, %c0;\n");
-            ptx.push_str("    dp4a.s32.s32 %c1, %a1, %b1, %c1;\n\n");
         }
 
         ptx.push_str("    add.u32 %r12, %r12, 32;\n");
         ptx.push_str("    bra $fp8_k_loop;\n");
         ptx.push_str("$fp8_k_done:\n\n");
 
-        if config.activation == Activation::ReLU {
-            for i in 0..4 {
-                ptx.push_str(&format!("    setp.lt.f32 %p2, %c{}, 0f00000000;\n", i));
-                ptx.push_str(&format!("    @%p2 mov.f32 %c{}, 0f00000000;\n", i));
-            }
-        }
+        let acc_regs: Vec<String> = (0..4).map(|i| format!("%c{i}")).collect();
+        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
 
         ptx.push_str("    shl.b32 %r18, %r10, 1;\n");
         ptx.push_str("    add.u32 %r19, %r5, %r9;\n");
@@ -167,7 +243,11 @@ impl PtxGenerator {
         ptx
     }
 
-    pub fn emit_int4_tensor_core_gemm(&self, kernel_name: &str, _config: &GemmConfig) -> String {
+    pub fn emit_int4_tensor_core_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        assert!(
+            config.activation == Activation::None,
+            "INT4 GEMM produces raw s32 accumulators; fused activation is not supported"
+        );
         let mut ptx = String::with_capacity(4096);
         ptx.push_str(".version 8.0\n");
         ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
@@ -283,6 +363,7 @@ impl PtxGenerator {
         ptx.push_str("    .reg .b32 %a<8>;\n");
         ptx.push_str("    .reg .b32 %b<8>;\n");
         ptx.push_str("    .reg .f32 %c<8>;\n");
+        ptx.push_str("    .reg .f32 %act_t;\n");
         ptx.push_str("    .reg .pred %p<8>;\n");
         ptx.push_str("    .reg .b32 %r<32>;\n");
         ptx.push_str("    .reg .b64 %rd<24>;\n\n");
@@ -353,12 +434,8 @@ impl PtxGenerator {
         ptx.push_str("    @%p3 bra $wmma_async_loop;\n\n");
 
         ptx.push_str("$wmma_async_done:\n");
-        if config.activation == Activation::ReLU {
-            for i in 0..8 {
-                ptx.push_str(&format!("    setp.lt.f32 %p4, %c{}, 0f00000000;\n", i));
-                ptx.push_str(&format!("    @%p4 mov.f32 %c{}, 0f00000000;\n", i));
-            }
-        }
+        let acc_regs: Vec<String> = (0..8).map(|i| format!("%c{i}")).collect();
+        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
 
         ptx.push_str("    mad.lo.u32 %r25, %r5, %r2, %r7;\n");
         ptx.push_str("    mul.wide.u32 %rd15, %r25, 4;\n");
@@ -409,6 +486,7 @@ impl PtxGenerator {
         ptx.push_str("    .reg .b32 %a<16>;\n");
         ptx.push_str("    .reg .b32 %b<16>;\n");
         ptx.push_str(&format!("    .reg .f32 %c<{}>;\n", num_acc));
+        ptx.push_str("    .reg .f32 %act_t;\n");
         ptx.push_str("    .reg .pred %p<12>;\n");
         ptx.push_str("    .reg .b32 %r<64>;\n");
         ptx.push_str("    .reg .b64 %rd<32>;\n\n");
@@ -441,9 +519,7 @@ impl PtxGenerator {
             if is_128 { 64 } else { 32 }
         ));
 
-        ptx.push_str("    mov.u32 %r16, smem;\n");
-        ptx.push_str("    mov.u64 %rd11, smem;\n");
-        ptx.push_str("    cvta.shared.u64 %rd10, %rd11;\n\n");
+        ptx.push_str("    mov.u32 %r16, smem;\n\n");
 
         ptx.push_str("    mov.u32 %r8, 0;\n");
         ptx.push_str("    setp.ge.u32 %p1, %r8, %r3;\n");
@@ -488,9 +564,8 @@ impl PtxGenerator {
         ptx.push_str("$mw_compute:\n");
         ptx.push_str("    bar.sync 0;\n");
         ptx.push_str(&format!("    mul.lo.u32 %r20, %r17, {};\n", stage_bytes));
-        ptx.push_str("    cvt.u64.u32 %rd12, %r20;\n");
-        ptx.push_str("    add.u64 %rd13, %rd10, %rd12;\n");
-        ptx.push_str(&format!("    add.u64 %rd14, %rd13, {};\n\n", a_stage_bytes));
+        ptx.push_str("    add.u32 %r60, %r16, %r20;\n"); // A stage base (shared, 32-bit)
+        ptx.push_str(&format!("    add.u32 %r61, %r60, {};\n\n", a_stage_bytes)); // B stage base
 
         ptx.push_str("    and.b32 %r21, %r12, 15;\n");
         ptx.push_str("    shr.u32 %r22, %r12, 4;\n");
@@ -502,11 +577,10 @@ impl PtxGenerator {
             ptx.push_str("    shl.b32 %r25, %r23, 5;\n");
             ptx.push_str("    shl.b32 %r24, %r24, 4;\n");
             ptx.push_str("    or.b32 %r25, %r25, %r24;\n");
-            ptx.push_str("    cvt.u64.u32 %rd15, %r25;\n");
-            ptx.push_str("    add.u64 %rd15, %rd13, %rd15;\n");
+            ptx.push_str("    add.u32 %r62, %r60, %r25;\n");
             let reg_off = wm * 4;
             ptx.push_str(&format!(
-                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a{}, %a{}, %a{}, %a{}}}, [%rd15];\n",
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a{}, %a{}, %a{}, %a{}}}, [%r62];\n",
                 reg_off, reg_off + 1, reg_off + 2, reg_off + 3
             ));
         }
@@ -521,11 +595,10 @@ impl PtxGenerator {
             ptx.push_str(&format!("    shl.b32 %r29, %r21, {};\n", b_row_shift));
             ptx.push_str("    shl.b32 %r27, %r27, 4;\n");
             ptx.push_str("    or.b32 %r29, %r29, %r27;\n");
-            ptx.push_str("    cvt.u64.u32 %rd16, %r29;\n");
-            ptx.push_str("    add.u64 %rd16, %rd14, %rd16;\n");
+            ptx.push_str("    add.u32 %r63, %r61, %r29;\n");
             let b_off = wn * 4;
             ptx.push_str(&format!(
-                "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b{}, %b{}, %b{}, %b{}}}, [%rd16];\n",
+                "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%b{}, %b{}, %b{}, %b{}}}, [%r63];\n",
                 b_off, b_off + 1, b_off + 2, b_off + 3
             ));
         }
@@ -545,17 +618,17 @@ impl PtxGenerator {
             }
         }
 
+        // every warp must finish reading this stage before the next iteration's
+        // cp.async overwrites it (write-after-read hazard)
+        ptx.push_str("    bar.sync 0;\n");
         ptx.push_str("    mov.u32 %r8, %r18;\n");
         ptx.push_str("    xor.b32 %r17, %r17, 1;\n");
         ptx.push_str("    setp.lt.u32 %p3, %r8, %r3;\n");
         ptx.push_str("    @%p3 bra $mw_loop;\n\n");
 
         ptx.push_str("$mw_done:\n");
-        if config.activation == Activation::ReLU {
-            for i in 0..num_acc {
-                ptx.push_str(&format!("    max.f32 %c{}, %c{}, 0f00000000;\n", i, i));
-            }
-        }
+        let acc_regs: Vec<String> = (0..num_acc).map(|i| format!("%c{i}")).collect();
+        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
 
         ptx.push_str("    shr.u32 %r30, %r12, 2;\n");
         ptx.push_str("    and.b32 %r31, %r12, 3;\n");
@@ -640,7 +713,8 @@ impl PtxGenerator {
             ptx.push_str("    setp.lt.u32 %p7, %r46, %r1;\n");
             ptx.push_str("    setp.lt.u32 %p8, %r47, %r3;\n");
             ptx.push_str("    and.pred %p7, %p7, %p8;\n");
-            ptx.push_str("    @%p7 cp.async.ca.shared.global [%r45], [%rd20], 16;\n");
+            ptx.push_str("    selp.u32 %r58, 16, 0, %p7;\n"); // src-size 0 => smem chunk zero-filled
+            ptx.push_str("    cp.async.ca.shared.global [%r45], [%rd20], 16, %r58;\n");
         }
 
         let b_chunks = 16 * (bn / 8);
@@ -672,7 +746,8 @@ impl PtxGenerator {
             ptx.push_str("    setp.lt.u32 %p9, %r55, %r3;\n");
             ptx.push_str("    setp.lt.u32 %p10, %r56, %r2;\n");
             ptx.push_str("    and.pred %p9, %p9, %p10;\n");
-            ptx.push_str("    @%p9 cp.async.ca.shared.global [%r53], [%rd21], 16;\n");
+            ptx.push_str("    selp.u32 %r59, 16, 0, %p9;\n");
+            ptx.push_str("    cp.async.ca.shared.global [%r53], [%rd21], 16, %r59;\n");
         }
     }
 
@@ -716,6 +791,7 @@ impl PtxGenerator {
         ptx.push_str("    .reg .b32 %a<8>;\n");
         ptx.push_str("    .reg .b32 %b<8>;\n");
         ptx.push_str("    .reg .f32 %c<8>;\n");
+        ptx.push_str("    .reg .f32 %act_t;\n");
         ptx.push_str("    .reg .pred %p<8>;\n");
         ptx.push_str("    .reg .b32 %r<16>;\n");
         ptx.push_str("    .reg .b64 %rd<16>;\n");
@@ -763,12 +839,8 @@ impl PtxGenerator {
         ptx.push_str("    bra $wmma_k_loop;\n");
         ptx.push_str("$wmma_k_done:\n\n");
 
-        if config.activation == Activation::ReLU {
-            for i in 0..8 {
-                ptx.push_str(&format!("    setp.lt.f32 %p2, %c{}, 0f00000000;\n", i));
-                ptx.push_str(&format!("    @%p2 mov.f32 %c{}, 0f00000000;\n", i));
-            }
-        }
+        let acc_regs: Vec<String> = (0..8).map(|i| format!("%c{i}")).collect();
+        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
 
         ptx.push_str("    mad.lo.u32 %r11, %r5, %r2, %r7;\n");
         ptx.push_str("    mul.wide.u32 %rd8, %r11, 4;\n");
@@ -919,34 +991,8 @@ impl PtxGenerator {
         ptx.push_str("    bra $k_tile_loop;\n");
         ptx.push_str("$k_tile_done:\n\n");
 
-        match config.activation {
-            Activation::None => {}
-            Activation::ReLU => {
-                ptx.push_str("    setp.lt.f32 %p12, %f0, 0f00000000;\n");
-                ptx.push_str("    @%p12 mov.f32 %f0, 0f00000000;\n\n");
-            }
-            Activation::GELU => {
-                ptx.push_str("    mul.f32 %f5, %f0, 0f3FD9D89D;\n");
-                ptx.push_str("    neg.f32 %f5, %f5;\n");
-                ptx.push_str("    ex2.approx.f32 %f5, %f5;\n");
-                ptx.push_str("    add.f32 %f5, %f5, 0f3F800000;\n");
-                ptx.push_str("    rcp.approx.f32 %f5, %f5;\n");
-                ptx.push_str("    mul.f32 %f0, %f0, %f5;\n\n");
-            }
-            Activation::Sigmoid => {
-                ptx.push_str("    neg.f32 %f5, %f0;\n");
-                ptx.push_str("    ex2.approx.f32 %f5, %f5;\n");
-                ptx.push_str("    add.f32 %f5, %f5, 0f3F800000;\n");
-                ptx.push_str("    rcp.approx.f32 %f0, %f5;\n\n");
-            }
-            Activation::Swish => {
-                ptx.push_str("    neg.f32 %f5, %f0;\n");
-                ptx.push_str("    ex2.approx.f32 %f5, %f5;\n");
-                ptx.push_str("    add.f32 %f5, %f5, 0f3F800000;\n");
-                ptx.push_str("    rcp.approx.f32 %f5, %f5;\n");
-                ptx.push_str("    mul.f32 %f0, %f0, %f5;\n\n");
-            }
-        }
+        Self::emit_activation(&mut ptx, &["%f0".to_string()], "%f5", config.activation);
+        ptx.push('\n');
 
         ptx.push_str("    setp.lt.u32 %p9, %r8, %r1;\n");
         ptx.push_str("    setp.lt.u32 %p10, %r9, %r2;\n");
@@ -1032,7 +1078,9 @@ impl PtxGenerator {
             ptx.push_str("    bar.sync 0;\n");
         }
 
-        // Thread 0 computes rsqrt(mean + eps)
+        // Thread 0 computes rsqrt(mean + eps); everyone else skips straight to the barrier
+        ptx.push_str("    setp.ne.u32 %p4, %r3, 0;\n");
+        ptx.push_str("    @%p4 bra $rms_inv_done;\n");
         ptx.push_str("    ld.shared.f32 %f5, [%rd7];\n");
         ptx.push_str("    cvt.rn.f32.u32 %f6, %r1;\n");
         ptx.push_str("    div.rn.f32 %f5, %f5, %f6;\n");
@@ -1042,6 +1090,7 @@ impl PtxGenerator {
         ));
         ptx.push_str("    rsqrt.approx.f32 %f5, %f5;\n");
         ptx.push_str("    st.shared.f32 [%rd7], %f5;\n");
+        ptx.push_str("$rms_inv_done:\n");
         ptx.push_str("    bar.sync 0;\n\n");
 
         // Broadcast inv_rms to all threads
@@ -1177,8 +1226,10 @@ impl PtxGenerator {
         ptx.push_str("    mul.wide.u32 %rd13, %r4, 4;\n");
         ptx.push_str("    add.u64 %rd12, %rd10, %rd13;\n\n");
 
-        let scale = 1.0f32 / (config.head_dim as f32).sqrt();
-        ptx.push_str(&format!("    mov.f32 %f1, 0f{:08X};\n", scale.to_bits()));
+        // scale = 1/sqrt(head_dim), taken from the runtime head_dim parameter so the
+        // kernel stays consistent with the launch arguments
+        ptx.push_str("    cvt.rn.f32.u32 %f1, %r2;\n");
+        ptx.push_str("    rsqrt.approx.f32 %f1, %f1;\n");
 
         for e in 0..elems_per_thread {
             ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
@@ -1366,6 +1417,139 @@ mod tests {
         let ptx_hopper = PtxGenerator::new(90).emit_tensor_core_gemm("gemm_fp8_e5m2", &cfg_e5m2);
         assert!(ptx_hopper.contains(".target sm_90"));
         assert!(ptx_hopper.contains("mma.sync.aligned.m16n8k32.row.col.f32.e5m2.e5m2.f32"));
+    }
+
+    #[test]
+    fn test_sigmoid_swish_gelu_scale_exponent_by_log2e() {
+        let gen = PtxGenerator::new(86);
+        for act in [Activation::Sigmoid, Activation::Swish, Activation::GELU] {
+            let cfg = GemmConfig {
+                activation: act,
+                ..GemmConfig::default()
+            };
+            let ptx = gen.emit_tiled_gemm("act_gemm", &cfg);
+            // ex2 is base-2: the argument must be pre-multiplied by (a multiple of) log2(e)
+            let has_scale = ptx.contains("0fBFB8AA3B") || ptx.contains("0fC01D265F");
+            assert!(has_scale, "{act:?} epilogue is missing the log2(e) scale");
+            assert!(ptx.contains("ex2.approx.f32"));
+        }
+    }
+
+    #[test]
+    fn test_tensor_core_kernels_apply_every_activation() {
+        for act in [Activation::GELU, Activation::Sigmoid, Activation::Swish] {
+            for (bm, sm) in [(16usize, 86u32), (64, 86), (16, 75)] {
+                let cfg = GemmConfig {
+                    use_tensor_cores: true,
+                    block_m: bm,
+                    block_n: bm,
+                    activation: act,
+                    ..GemmConfig::default()
+                };
+                let ptx = PtxGenerator::new(sm).emit_tensor_core_gemm("tc_act", &cfg);
+                assert!(
+                    ptx.contains("ex2.approx.f32"),
+                    "{act:?} was silently dropped (bm={bm}, sm={sm})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "sm_89")]
+    fn test_fp8_rejected_below_ada() {
+        let cfg = GemmConfig {
+            use_tensor_cores: true,
+            a_dtype: DType::F8E4M3,
+            b_dtype: DType::F8E4M3,
+            ..GemmConfig::default()
+        };
+        let _ = PtxGenerator::new(86).emit_tensor_core_gemm("fp8_on_ampere", &cfg);
+    }
+
+    #[test]
+    fn test_fp8_fragment_order_and_ptx_version() {
+        let cfg = GemmConfig {
+            use_tensor_cores: true,
+            a_dtype: DType::F8E4M3,
+            b_dtype: DType::F8E4M3,
+            ..GemmConfig::default()
+        };
+        let ptx = PtxGenerator::new(89).emit_tensor_core_gemm("fp8", &cfg);
+        assert!(ptx.contains(".version 8.4"));
+        assert!(!ptx.contains("dp4a"));
+        // a1 must come from the row 8 below (stride K*8), a2 from k+16 in the same row
+        let a1 = ptx.find("ld.global.u32 %a1, [%rd8]").expect("a1 load");
+        let a2 = ptx.find("ld.global.u32 %a2, [%rd6]").expect("a2 load");
+        assert!(a2 < a1);
+    }
+
+    #[test]
+    fn test_compile_lowers_rmsnorm_and_swiglu_modules() {
+        let gen = PtxGenerator::new(86);
+        let mut m = KernelModule::new("rms");
+        m.ops.push(TileOp::RMSNorm(RMSNormConfig::default()));
+        let ptx = gen.try_compile(&m).unwrap();
+        assert!(ptx.contains(".visible .entry rms"));
+        assert!(ptx.contains("param_hidden_dim"));
+
+        let mut m = KernelModule::new("swi");
+        m.ops.push(TileOp::SwiGLU(SwiGLUConfig::default()));
+        assert!(gen.try_compile(&m).unwrap().contains("param_gate"));
+    }
+
+    #[test]
+    fn test_compile_rejects_empty_module_and_fused_tensor_core_groups() {
+        let gen = PtxGenerator::new(86);
+        assert!(gen.try_compile(&KernelModule::new("empty")).is_err());
+
+        let tc = GemmConfig {
+            use_tensor_cores: true,
+            ..GemmConfig::default()
+        };
+        let mut m = KernelModule::new("fused_tc");
+        m.ops.push(TileOp::TileMatMul(tc.clone()));
+        m.ops.push(TileOp::TileMatMul(tc));
+        assert!(gen.try_compile(&m).is_err());
+    }
+
+    #[test]
+    fn test_rmsnorm_only_thread0_rewrites_shared_sum() {
+        let ptx = PtxGenerator::new(86).emit_rmsnorm("rms", &RMSNormConfig::default());
+        let guard = ptx.find("@%p4 bra $rms_inv_done").expect("tid==0 guard");
+        let write = ptx.find("rsqrt.approx.f32").expect("rsqrt");
+        assert!(guard < write);
+        assert!(ptx.contains("$rms_inv_done:"));
+    }
+
+    #[test]
+    fn test_multiwarp_pipeline_is_race_free_and_zero_fills() {
+        let cfg = GemmConfig {
+            use_tensor_cores: true,
+            block_m: 64,
+            block_n: 64,
+            ..GemmConfig::default()
+        };
+        let ptx = PtxGenerator::new(86).emit_tensor_core_gemm("mw", &cfg);
+        assert!(!ptx.contains("cvta.shared"));
+        assert!(ptx.contains("cp.async.ca.shared.global [%r45], [%rd20], 16, %r58"));
+        // barrier between the last mma of an iteration and the next prefetch
+        let last_mma = ptx.rfind("mma.sync.aligned.m16n8k16").unwrap();
+        let tail = &ptx[last_mma..];
+        let bar = tail.find("bar.sync 0").expect("end-of-iteration barrier");
+        let next = tail.find("mov.u32 %r8, %r18").unwrap();
+        assert!(bar < next);
+    }
+
+    #[test]
+    fn test_flash_attention_scale_uses_runtime_head_dim() {
+        let cfg = FlashAttentionConfig {
+            head_dim: 64,
+            ..FlashAttentionConfig::default()
+        };
+        let ptx = PtxGenerator::new(86).emit_flash_attention("fa", &cfg);
+        assert!(ptx.contains("cvt.rn.f32.u32 %f1, %r2"));
+        assert!(ptx.contains("rsqrt.approx.f32 %f1, %f1"));
     }
 
     #[test]

@@ -210,7 +210,7 @@ $k_done:
         (h_c[0] - cpu_c_0).abs()
     );
 
-    let ptx_gen = tessera::backend_ptx::PtxGenerator::new(86);
+    let ptx_gen = tessera::backend_ptx::PtxGenerator::new(gpu.ptx_target_sm());
     let async_cfg = tessera::ir::GemmConfig {
         use_tensor_cores: true,
         ..tessera::ir::GemmConfig::default()
