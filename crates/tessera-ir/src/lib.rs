@@ -48,7 +48,7 @@ impl DType {
 
     /// Exact number of bytes needed to store `num_elements` densely packed elements.
     pub const fn storage_bytes(&self, num_elements: usize) -> usize {
-        (num_elements * self.size_in_bits() + 7) / 8
+        (num_elements * self.size_in_bits()).div_ceil(8)
     }
 
     pub const fn ptx_type_str(&self) -> &'static str {

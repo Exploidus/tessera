@@ -190,7 +190,9 @@ fn matmul_tensor_core(
         ));
     }
     if a_u16.len() != (m as usize) * (k as usize) || b_u16.len() != (k as usize) * (n as usize) {
-        return Err(PyRuntimeError::new_err("Matrix shape mismatch for tensor-core GEMM"));
+        return Err(PyRuntimeError::new_err(
+            "Matrix shape mismatch for tensor-core GEMM",
+        ));
     }
     let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_wmma_gemm";

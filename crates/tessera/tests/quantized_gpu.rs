@@ -21,7 +21,10 @@ fn test_int4_tensor_core_jit_and_launch_gpu() {
         return;
     };
     if gpu.sm_arch < 80 {
-        eprintln!("SKIPPED: INT4 mma.m16n8k32 needs sm_80+, device is sm_{}", gpu.sm_arch);
+        eprintln!(
+            "SKIPPED: INT4 mma.m16n8k32 needs sm_80+, device is sm_{}",
+            gpu.sm_arch
+        );
         return;
     }
 
@@ -33,7 +36,8 @@ fn test_int4_tensor_core_jit_and_launch_gpu() {
         acc_dtype: DType::I32,
         ..GemmConfig::default()
     };
-    let ptx = PtxGenerator::new(gpu.ptx_target_sm()).emit_tensor_core_gemm("gemm_int4_16x8x32", &cfg);
+    let ptx =
+        PtxGenerator::new(gpu.ptx_target_sm()).emit_tensor_core_gemm("gemm_int4_16x8x32", &cfg);
     let cu_mod = gpu.load_ptx(&ptx).expect("INT4 PTX JIT load failed");
     let kernel = cu_mod
         .get_kernel("gemm_int4_16x8x32")
