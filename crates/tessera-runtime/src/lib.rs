@@ -521,11 +521,11 @@ impl GpuContext {
             let _ = (driver.cu_ctx_get_current)(&mut ctx);
             let mut ownership = CtxOwnership::Borrowed;
             let mut device: CUdevice = 0;
-            let res = (driver.cu_device_get)(&mut device, 0);
-            if res != CUDA_SUCCESS {
-                return Err(format!("cuDeviceGet failed for ordinal 0: code {}", res));
-            }
             if ctx.is_null() {
+                let res = (driver.cu_device_get)(&mut device, 0);
+                if res != CUDA_SUCCESS {
+                    return Err(format!("cuDeviceGet failed for ordinal 0: code {}", res));
+                }
                 let res = (driver.cu_device_primary_ctx_retain)(&mut ctx, device);
                 if res != CUDA_SUCCESS {
                     return Err(format!("cuDevicePrimaryCtxRetain failed: code {}", res));
@@ -536,6 +536,12 @@ impl GpuContext {
                     return Err(format!("cuCtxSetCurrent failed: code {}", res));
                 }
                 ownership = CtxOwnership::Primary;
+            } else {
+                // Join the caller's context on whatever device it lives on.
+                let res = (driver.cu_ctx_get_device)(&mut device);
+                if res != CUDA_SUCCESS {
+                    return Err(format!("cuCtxGetDevice failed: code {}", res));
+                }
             }
 
             let mut name_buf = [0u8; 256];
@@ -644,6 +650,7 @@ impl Drop for GpuContext {
                     }
                 }
                 CtxOwnership::Primary => {
+                    let _ = (self.driver.cu_ctx_set_current)(std::ptr::null_mut());
                     let _ = (self.driver.cu_device_primary_ctx_release)(self.device);
                 }
                 CtxOwnership::Borrowed => {}

@@ -51,6 +51,7 @@ pub struct CudaDriver {
     pub cu_ctx_sync: unsafe extern "system" fn() -> CUresult,
     pub cu_ctx_get_current: unsafe extern "system" fn(pctx: *mut CUcontext) -> CUresult,
     pub cu_ctx_set_current: unsafe extern "system" fn(ctx: CUcontext) -> CUresult,
+    pub cu_ctx_get_device: unsafe extern "system" fn(dev: *mut CUdevice) -> CUresult,
     pub cu_device_primary_ctx_retain:
         unsafe extern "system" fn(pctx: *mut CUcontext, dev: CUdevice) -> CUresult,
     pub cu_device_primary_ctx_release: unsafe extern "system" fn(dev: CUdevice) -> CUresult,
@@ -191,6 +192,7 @@ impl CudaDriver {
                 cu_ctx_sync: sym!("cuCtxSynchronize"),
                 cu_ctx_get_current: sym!("cuCtxGetCurrent"),
                 cu_ctx_set_current: sym!("cuCtxSetCurrent"),
+                cu_ctx_get_device: sym!("cuCtxGetDevice"),
                 cu_device_primary_ctx_retain: sym!("cuDevicePrimaryCtxRetain"),
                 cu_device_primary_ctx_release: sym!("cuDevicePrimaryCtxRelease_v2"),
                 cu_device_get_attribute: sym!("cuDeviceGetAttribute"),

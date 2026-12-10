@@ -98,11 +98,12 @@ def tessera_matmul(
 
     if not _matmul_supported(a, b) or (out is not None and (out.dtype != torch.float32 or not out.is_contiguous())):
         res = torch.matmul(a, b) if out is None else torch.matmul(a, b, out=out)
-        if activation:
-            act = {"relu": torch.relu, "sigmoid": torch.sigmoid,
-                   "swish": torch.nn.functional.silu, "gelu": lambda x: x * torch.sigmoid(1.702 * x)}
-            if activation.lower() in act:
-                res = act[activation.lower()](res)
+        if activation and activation.lower() != "none":
+            act = {"relu": torch.relu, "sigmoid": torch.sigmoid, "swish": torch.nn.functional.silu,
+                   "silu": torch.nn.functional.silu, "gelu": lambda x: x * torch.sigmoid(1.702 * x)}
+            if activation.lower() not in act:
+                raise ValueError(f"unknown activation '{activation}'")
+            res = act[activation.lower()](res)
         return res
 
     m, k = a.shape

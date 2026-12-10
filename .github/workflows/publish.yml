@@ -6,6 +6,9 @@ on:
       - 'v*'
   workflow_dispatch:
 
+env:
+  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
 jobs:
   publish:
     name: Publish Crates
@@ -27,24 +30,44 @@ jobs:
 
       - name: Publish tessera-ir
         if: steps.token_check.outputs.skip != 'true'
-        run: cargo publish -p tessera-ir --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p tessera-ir
+      - name: Wait for crates.io index
+        if: steps.token_check.outputs.skip != 'true'
+        run: sleep 30
+
 
       - name: Publish tessera-backend-ptx
         if: steps.token_check.outputs.skip != 'true'
-        run: cargo publish -p tessera-backend-ptx --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p tessera-backend-ptx
+      - name: Wait for crates.io index
+        if: steps.token_check.outputs.skip != 'true'
+        run: sleep 30
+
 
       - name: Publish tessera-backend-spirv
         if: steps.token_check.outputs.skip != 'true'
-        run: cargo publish -p tessera-backend-spirv --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p tessera-backend-spirv
+      - name: Wait for crates.io index
+        if: steps.token_check.outputs.skip != 'true'
+        run: sleep 30
+
 
       - name: Publish tessera-backend-metal
         if: steps.token_check.outputs.skip != 'true'
-        run: cargo publish -p tessera-backend-metal --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p tessera-backend-metal
+      - name: Wait for crates.io index
+        if: steps.token_check.outputs.skip != 'true'
+        run: sleep 30
+
 
       - name: Publish tessera-runtime
         if: steps.token_check.outputs.skip != 'true'
-        run: cargo publish -p tessera-runtime --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p tessera-runtime
+      - name: Wait for crates.io index
+        if: steps.token_check.outputs.skip != 'true'
+        run: sleep 30
+
 
       - name: Publish tessera-gpu
         if: steps.token_check.outputs.skip != 'true'
-        run: cargo publish -p tessera-gpu --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p tessera-gpu

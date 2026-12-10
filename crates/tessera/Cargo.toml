@@ -13,11 +13,11 @@ name = "tessera"
 path = "src/lib.rs"
 
 [dependencies]
-tessera-ir = { path = "../tessera-ir", version = "0.3.1" }
-tessera-backend-ptx = { path = "../tessera-backend-ptx", version = "0.3.1" }
-tessera-backend-spirv = { path = "../tessera-backend-spirv", version = "0.3.1" }
-tessera-backend-metal = { path = "../tessera-backend-metal", version = "0.3.1" }
-tessera-runtime = { path = "../tessera-runtime", version = "0.3.1" }
+tessera-ir = { path = "../tessera-ir", version = "0.3.2" }
+tessera-backend-ptx = { path = "../tessera-backend-ptx", version = "0.3.2" }
+tessera-backend-spirv = { path = "../tessera-backend-spirv", version = "0.3.2" }
+tessera-backend-metal = { path = "../tessera-backend-metal", version = "0.3.2" }
+tessera-runtime = { path = "../tessera-runtime", version = "0.3.2" }
 
 [[bin]]
 name = "tessera"

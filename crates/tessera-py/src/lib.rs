@@ -72,6 +72,19 @@ fn compile_metal(name: &str) -> PyResult<String> {
     Ok(gen.emit_metal_gemm(name, &config))
 }
 
+fn parse_activation(name: Option<&str>) -> PyResult<Activation> {
+    match name.unwrap_or("none").to_lowercase().as_str() {
+        "none" | "" => Ok(Activation::None),
+        "relu" => Ok(Activation::ReLU),
+        "gelu" => Ok(Activation::GELU),
+        "sigmoid" => Ok(Activation::Sigmoid),
+        "swish" | "silu" => Ok(Activation::Swish),
+        other => Err(PyRuntimeError::new_err(format!(
+            "unknown activation '{other}' (expected none, relu, gelu, sigmoid or swish)"
+        ))),
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (a, b, m, n, k, activation=None))]
 fn matmul(
@@ -90,13 +103,7 @@ fn matmul(
         return Err(PyRuntimeError::new_err("Matrix B size mismatch"));
     }
 
-    let act = match activation.unwrap_or("none").to_lowercase().as_str() {
-        "relu" => Activation::ReLU,
-        "gelu" => Activation::GELU,
-        "sigmoid" => Activation::Sigmoid,
-        "swish" => Activation::Swish,
-        _ => Activation::None,
-    };
+    let act = parse_activation(activation)?;
 
     let gpu = GpuContext::init().map_err(|e| PyRuntimeError::new_err(e))?;
     let kernel_name = "tessera_py_gemm";
@@ -810,13 +817,7 @@ fn matmul_ptr(
             "Null CUDA pointer passed to matmul_ptr",
         ));
     }
-    let act = match activation.unwrap_or("none").to_lowercase().as_str() {
-        "relu" => Activation::ReLU,
-        "gelu" => Activation::GELU,
-        "sigmoid" => Activation::Sigmoid,
-        "swish" => Activation::Swish,
-        _ => Activation::None,
-    };
+    let act = parse_activation(activation)?;
     let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
     let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
 
