@@ -211,11 +211,16 @@ $k_done:
     );
 
     let ptx_gen = tessera::backend_ptx::PtxGenerator::new(gpu.ptx_target_sm());
-    let async_cfg = tessera::ir::GemmConfig {
+    let async_16_cfg = tessera::ir::GemmConfig {
+        block_m: 16,
+        block_n: 16,
+        warp_m: 16,
+        warp_n: 16,
+        num_threads: 32,
         use_tensor_cores: true,
         ..tessera::ir::GemmConfig::default()
     };
-    let async_ptx = ptx_gen.emit_tensor_core_gemm("wmma_async_16x16", &async_cfg);
+    let async_ptx = ptx_gen.emit_tensor_core_gemm("wmma_async_16x16", &async_16_cfg);
     let async_mod = gpu.load_ptx(&async_ptx)?;
     let async_kernel = async_mod.get_kernel("wmma_async_16x16")?;
 
@@ -235,10 +240,52 @@ $k_done:
     let async_tflops = (total_flops / async_duration.as_secs_f64()) / 1e12;
 
     d_c.download(&mut h_c)?;
-    println!("Async cp.async Latency: {:.3?}", async_duration);
-    println!("Async cp.async Throughput: {:.2} TFLOPS", async_tflops);
+    println!("Async cp.async (16x16) Latency: {:.3?}", async_duration);
     println!(
-        "C[0, 0] GPU (cp.async): {:.4}, CPU: {:.4}, diff: {:.6}",
+        "Async cp.async (16x16) Throughput: {:.2} TFLOPS",
+        async_tflops
+    );
+    println!(
+        "C[0, 0] GPU (cp.async 16x16): {:.4}, CPU: {:.4}, diff: {:.6}",
+        h_c[0],
+        cpu_c_0,
+        (h_c[0] - cpu_c_0).abs()
+    );
+
+    // Multi-warp 64x64 cp.async + ldmatrix + mma.m16n8k16
+    let async_64_cfg = tessera::ir::GemmConfig {
+        use_tensor_cores: true,
+        ..tessera::ir::GemmConfig::default()
+    };
+    let async_64_ptx = ptx_gen.emit_tensor_core_gemm("wmma_async_64x64", &async_64_cfg);
+    let async_64_mod = gpu.load_ptx(&async_64_ptx)?;
+    let async_64_kernel = async_64_mod.get_kernel("wmma_async_64x64")?;
+    let grid_64 = (n / 64, m / 64, 1u32);
+    let block_64 = (128u32, 1u32, 1u32);
+
+    unsafe {
+        async_64_kernel.launch(grid_64, block_64, 0, &mut args)?;
+    }
+    gpu.sync()?;
+
+    let start_64 = Instant::now();
+    for _ in 0..iters {
+        unsafe {
+            async_64_kernel.launch(grid_64, block_64, 0, &mut args)?;
+        }
+    }
+    gpu.sync()?;
+    let async_64_duration = start_64.elapsed() / iters;
+    let async_64_tflops = (total_flops / async_64_duration.as_secs_f64()) / 1e12;
+
+    d_c.download(&mut h_c)?;
+    println!("Async cp.async (64x64) Latency: {:.3?}", async_64_duration);
+    println!(
+        "Async cp.async (64x64) Throughput: {:.2} TFLOPS",
+        async_64_tflops
+    );
+    println!(
+        "C[0, 0] GPU (cp.async 64x64): {:.4}, CPU: {:.4}, diff: {:.6}",
         h_c[0],
         cpu_c_0,
         (h_c[0] - cpu_c_0).abs()
