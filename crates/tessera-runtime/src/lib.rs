@@ -3,9 +3,10 @@
 pub mod autotune;
 pub mod cuda_driver;
 
+use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tessera_backend_ptx::PtxGenerator;
 use tessera_ir::KernelModule;
 
@@ -430,7 +431,24 @@ pub struct GpuContext {
     ownership: CtxOwnership,
 }
 
+unsafe impl Send for GpuContext {}
+unsafe impl Sync for GpuContext {}
+
 impl GpuContext {
+    /// Ensures `self.ctx` is bound to the calling host thread if no context is current.
+    pub fn ensure_current(&self) -> Result<(), String> {
+        unsafe {
+            let mut current: CUcontext = std::ptr::null_mut();
+            let _ = (self.driver.cu_ctx_get_current)(&mut current);
+            if current.is_null() && !self.ctx.is_null() {
+                let res = (self.driver.cu_ctx_set_current)(self.ctx);
+                if res != CUDA_SUCCESS {
+                    return Err(format!("cuCtxSetCurrent failed with code: {}", res));
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn init() -> Result<Self, String> {
         Self::init_device(0)
     }
@@ -708,12 +726,37 @@ pub struct GpuKernel {
     _module: Arc<ModuleHandle>,
 }
 
+// CUDA driver CUfunction / CUmodule handles are safe to share across threads.
+unsafe impl Send for GpuKernel {}
+unsafe impl Sync for GpuKernel {}
+
+// ModuleHandle wraps CUmodule + Arc<CudaDriver>; safe to drop from any thread.
+unsafe impl Send for ModuleHandle {}
+unsafe impl Sync for ModuleHandle {}
+
 impl GpuKernel {
     pub unsafe fn launch(
         &self,
         grid_dim: (u32, u32, u32),
         block_dim: (u32, u32, u32),
         shared_mem_bytes: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        self.launch_on_stream(
+            grid_dim,
+            block_dim,
+            shared_mem_bytes,
+            std::ptr::null_mut(),
+            args,
+        )
+    }
+
+    pub unsafe fn launch_on_stream(
+        &self,
+        grid_dim: (u32, u32, u32),
+        block_dim: (u32, u32, u32),
+        shared_mem_bytes: u32,
+        stream: CUstream,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let res = (self.driver.cu_launch_kernel)(
@@ -725,7 +768,7 @@ impl GpuKernel {
             block_dim.1,
             block_dim.2,
             shared_mem_bytes,
-            std::ptr::null_mut(),
+            stream,
             args.as_mut_ptr(),
             std::ptr::null_mut(),
         );
@@ -733,5 +776,92 @@ impl GpuKernel {
             return Err(format!("cuLaunchKernel failed with code: {}", res));
         }
         Ok(())
+    }
+}
+
+/// Cache key for compiled CUDA modules/kernels.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct KernelCacheKey {
+    pub op_kind: String,
+    pub dtype: String,
+    pub tile_config: String,
+    pub target_sm: u32,
+}
+
+impl KernelCacheKey {
+    pub fn new(
+        op_kind: impl Into<String>,
+        dtype: impl Into<String>,
+        tile_config: impl Into<String>,
+        target_sm: u32,
+    ) -> Self {
+        Self {
+            op_kind: op_kind.into(),
+            dtype: dtype.into(),
+            tile_config: tile_config.into(),
+            target_sm,
+        }
+    }
+}
+
+/// Thread-safe cache of compiled `GpuKernel` handles keyed by `(op_kind, dtype, tile_config, target_sm)`.
+pub struct KernelCache {
+    entries: RwLock<HashMap<KernelCacheKey, Arc<GpuKernel>>>,
+}
+
+impl Default for KernelCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelCache {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+
+    /// Returns a cached `GpuKernel` if present, or emits PTX, loads the module, and caches it.
+    pub fn get_or_compile<F>(
+        &self,
+        gpu: &GpuContext,
+        key: KernelCacheKey,
+        kernel_name: &str,
+        emit_ptx: F,
+    ) -> Result<Arc<GpuKernel>, String>
+    where
+        F: FnOnce() -> String,
+    {
+        if let Ok(guard) = self.entries.read() {
+            if let Some(kernel) = guard.get(&key) {
+                return Ok(Arc::clone(kernel));
+            }
+        }
+
+        let ptx = emit_ptx();
+        let module = gpu.load_ptx(&ptx)?;
+        let kernel = Arc::new(module.get_kernel(kernel_name)?);
+
+        if let Ok(mut guard) = self.entries.write() {
+            let entry = guard.entry(key).or_insert_with(|| Arc::clone(&kernel));
+            return Ok(Arc::clone(entry));
+        }
+
+        Ok(kernel)
     }
 }

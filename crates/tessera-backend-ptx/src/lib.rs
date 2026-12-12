@@ -893,7 +893,11 @@ impl PtxGenerator {
             total_smem_bytes
         ));
 
+        let is_f16 = config.a_dtype == DType::F16;
         ptx.push_str("    .reg .pred %p<16>;\n");
+        if is_f16 {
+            ptx.push_str("    .reg .b16  %h<4>;\n");
+        }
         ptx.push_str("    .reg .b32  %r<48>;\n");
         ptx.push_str("    .reg .b64  %rd<48>;\n");
         ptx.push_str("    .reg .f32  %f<32>;\n\n");
@@ -940,9 +944,16 @@ impl PtxGenerator {
         ptx.push_str("    @!%p4 bra $load_a_store_smem;\n");
         ptx.push_str("    mul.lo.u32 %r12, %r8, %r3;\n");
         ptx.push_str("    add.s32 %r12, %r12, %r11;\n");
-        ptx.push_str("    mul.wide.u32 %rd5, %r12, 4;\n");
-        ptx.push_str("    add.u64 %rd6, %rd1, %rd5;\n");
-        ptx.push_str("    ld.global.f32 %f1, [%rd6];\n");
+        if is_f16 {
+            ptx.push_str("    mul.wide.u32 %rd5, %r12, 2;\n");
+            ptx.push_str("    add.u64 %rd6, %rd1, %rd5;\n");
+            ptx.push_str("    ld.global.u16 %h0, [%rd6];\n");
+            ptx.push_str("    cvt.f32.f16 %f1, %h0;\n");
+        } else {
+            ptx.push_str("    mul.wide.u32 %rd5, %r12, 4;\n");
+            ptx.push_str("    add.u64 %rd6, %rd1, %rd5;\n");
+            ptx.push_str("    ld.global.f32 %f1, [%rd6];\n");
+        }
         ptx.push_str("$load_a_store_smem:\n");
         ptx.push_str(&format!("    mad.lo.s32 %r13, %r5, {}, %r4;\n", tile_dim));
         ptx.push_str("    mul.wide.u32 %rd7, %r13, 4;\n");
@@ -957,9 +968,16 @@ impl PtxGenerator {
         ptx.push_str("    @!%p7 bra $load_b_store_smem;\n");
         ptx.push_str("    mul.lo.u32 %r15, %r14, %r2;\n");
         ptx.push_str("    add.s32 %r15, %r15, %r9;\n");
-        ptx.push_str("    mul.wide.u32 %rd9, %r15, 4;\n");
-        ptx.push_str("    add.u64 %rd10, %rd2, %rd9;\n");
-        ptx.push_str("    ld.global.f32 %f2, [%rd10];\n");
+        if is_f16 {
+            ptx.push_str("    mul.wide.u32 %rd9, %r15, 2;\n");
+            ptx.push_str("    add.u64 %rd10, %rd2, %rd9;\n");
+            ptx.push_str("    ld.global.u16 %h1, [%rd10];\n");
+            ptx.push_str("    cvt.f32.f16 %f2, %h1;\n");
+        } else {
+            ptx.push_str("    mul.wide.u32 %rd9, %r15, 4;\n");
+            ptx.push_str("    add.u64 %rd10, %rd2, %rd9;\n");
+            ptx.push_str("    ld.global.f32 %f2, [%rd10];\n");
+        }
         ptx.push_str("$load_b_store_smem:\n");
         ptx.push_str(&format!("    add.s32 %r16, %r13, {};\n", smem_elements));
         ptx.push_str("    mul.wide.u32 %rd11, %r16, 4;\n");
@@ -1005,6 +1023,95 @@ impl PtxGenerator {
         ptx.push_str("    st.global.f32 [%rd18], %f0;\n\n");
 
         ptx.push_str("$exit:\n");
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+
+        ptx
+    }
+
+    /// Warp-coalesced GEMV / skinny-M decode kernel (`M = 1..8`) for arbitrary `(M, N, K)`.
+    /// Grid: `(ceil_div(N, 128), M, 1)`, Block: `(128, 1, 1)`.
+    pub fn emit_gemv_decode(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        let is_f16 = config.a_dtype == DType::F16;
+        let elem_bytes = if is_f16 { 2 } else { 4 };
+
+        let mut ptx = String::with_capacity(2048);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_a,\n");
+        ptx.push_str("    .param .u64 param_b,\n");
+        ptx.push_str("    .param .u64 param_c,\n");
+        ptx.push_str("    .param .u32 param_m,\n");
+        ptx.push_str("    .param .u32 param_n,\n");
+        ptx.push_str("    .param .u32 param_k\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 128, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .reg .pred %p<4>;\n");
+        if is_f16 {
+            ptx.push_str("    .reg .b16 %h<4>;\n");
+        }
+        ptx.push_str("    .reg .b32 %r<16>;\n");
+        ptx.push_str("    .reg .b64 %rd<16>;\n");
+        ptx.push_str("    .reg .f32 %f<8>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_a];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_b];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_c];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_m];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_n];\n");
+        ptx.push_str("    ld.param.u32 %r3,  [param_k];\n\n");
+
+        // row = ctaid.y, col = ctaid.x * 128 + tid.x
+        ptx.push_str("    mov.u32 %r4, %ctaid.y;\n");
+        ptx.push_str("    mov.u32 %r5, %ctaid.x;\n");
+        ptx.push_str("    shl.b32 %r5, %r5, 7;\n");
+        ptx.push_str("    mov.u32 %r6, %tid.x;\n");
+        ptx.push_str("    add.u32 %r5, %r5, %r6;\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r4, %r1;\n");
+        ptx.push_str("    setp.ge.u32 %p2, %r5, %r2;\n");
+        ptx.push_str("    or.pred %p1, %p1, %p2;\n");
+        ptx.push_str("    @%p1 bra $gemv_exit;\n\n");
+
+        // Base pointers: A[row, 0], B[0, col], step_b = n * elem_bytes
+        ptx.push_str("    mul.lo.u32 %r7, %r4, %r3;\n");
+        ptx.push_str(&format!("    mul.wide.u32 %rd4, %r7, {};\n", elem_bytes));
+        ptx.push_str("    add.u64 %rd4, %rd1, %rd4;\n");
+        ptx.push_str(&format!("    mul.wide.u32 %rd5, %r5, {};\n", elem_bytes));
+        ptx.push_str("    add.u64 %rd5, %rd2, %rd5;\n");
+        ptx.push_str(&format!("    mul.wide.u32 %rd6, %r2, {};\n", elem_bytes));
+
+        ptx.push_str("    mov.f32 %f0, 0f00000000;\n");
+        ptx.push_str("    mov.u32 %r8, 0;\n");
+        ptx.push_str("$gemv_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p3, %r8, %r3;\n");
+        ptx.push_str("    @%p3 bra $gemv_done;\n");
+
+        if is_f16 {
+            ptx.push_str("    ld.global.u16 %h0, [%rd4];\n");
+            ptx.push_str("    cvt.f32.f16 %f1, %h0;\n");
+            ptx.push_str("    ld.global.u16 %h1, [%rd5];\n");
+            ptx.push_str("    cvt.f32.f16 %f2, %h1;\n");
+        } else {
+            ptx.push_str("    ld.global.f32 %f1, [%rd4];\n");
+            ptx.push_str("    ld.global.f32 %f2, [%rd5];\n");
+        }
+        ptx.push_str("    fma.rn.f32 %f0, %f1, %f2, %f0;\n");
+        ptx.push_str(&format!("    add.u64 %rd4, %rd4, {};\n", elem_bytes));
+        ptx.push_str("    add.u64 %rd5, %rd5, %rd6;\n");
+        ptx.push_str("    add.u32 %r8, %r8, 1;\n");
+        ptx.push_str("    bra $gemv_loop;\n");
+        ptx.push_str("$gemv_done:\n\n");
+
+        Self::emit_activation(&mut ptx, &["%f0".to_string()], "%f3", config.activation);
+        ptx.push_str("    mad.lo.u32 %r9, %r4, %r2, %r5;\n");
+        ptx.push_str("    mul.wide.u32 %rd7, %r9, 4;\n");
+        ptx.push_str("    add.u64 %rd7, %rd3, %rd7;\n");
+        ptx.push_str("    st.global.f32 [%rd7], %f0;\n");
+        ptx.push_str("$gemv_exit:\n");
         ptx.push_str("    ret;\n");
         ptx.push_str("}\n");
 
@@ -1565,5 +1672,37 @@ mod tests {
         let ptx = PtxGenerator::new(86).emit_tensor_core_gemm("gemm_int4", &cfg);
         assert!(ptx.contains(".target sm_86"));
         assert!(ptx.contains("mma.sync.aligned.m16n8k32.row.col.s32.s4.s4.s32"));
+    }
+
+    #[test]
+    fn test_gemv_decode_ptx_f16_and_f32() {
+        let cfg_f16 = GemmConfig {
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            activation: Activation::ReLU,
+            ..GemmConfig::default()
+        };
+        let ptx16 = PtxGenerator::new(86).emit_gemv_decode("gemv_16", &cfg_f16);
+        assert!(ptx16.contains("ld.global.u16"));
+        assert!(ptx16.contains("cvt.f32.f16"));
+        assert!(ptx16.contains("max.f32"));
+
+        let cfg_f32 = GemmConfig::default();
+        let ptx32 = PtxGenerator::new(86).emit_gemv_decode("gemv_32", &cfg_f32);
+        assert!(ptx32.contains("ld.global.f32"));
+        assert!(ptx32.contains("fma.rn.f32"));
+    }
+
+    #[test]
+    fn test_tiled_gemm_f16_predicated_ptx() {
+        let cfg = GemmConfig {
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            ..GemmConfig::default()
+        };
+        let ptx = PtxGenerator::new(86).emit_tiled_gemm("tiled_16", &cfg);
+        assert!(ptx.contains("ld.global.u16"));
+        assert!(ptx.contains("cvt.f32.f16"));
+        assert!(ptx.contains("st.global.f32"));
     }
 }

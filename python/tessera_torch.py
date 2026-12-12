@@ -45,18 +45,10 @@ def to_dlpack(tensor):
     return torch.to_dlpack(tensor)
 
 
-def _torch_sync(*tensors) -> None:
-    """
-    Tessera launches on the CUDA context's default stream, not on PyTorch's current
-    stream. Make sure everything PyTorch queued for these tensors has finished
-    before the kernel reads them (the kernel call itself blocks until completion).
-    """
+def _current_cuda_stream_ptr(tensor) -> int:
+    """Returns PyTorch's current CUDA stream pointer for the tensor's device."""
     import torch
-    seen = set()
-    for t in tensors:
-        if t is not None and t.is_cuda and t.device.index not in seen:
-            seen.add(t.device.index)
-            torch.cuda.current_stream(t.device).synchronize()
+    return int(torch.cuda.current_stream(tensor.device).cuda_stream)
 
 
 def _needs_grad(*tensors) -> bool:
@@ -74,11 +66,6 @@ def _matmul_supported(a, b) -> bool:
         return False
     if a.device != b.device or _needs_grad(a, b):  # Tessera kernels have no backward
         return False
-    if a.dtype == torch.float16:
-        m, k = a.shape
-        n = b.shape[1]
-        if m % 16 or n % 16 or k % 16:  # tensor-core kernel has no edge handling
-            return False
     return True
 
 
@@ -113,7 +100,7 @@ def tessera_matmul(
     use_tc = a_c.dtype == torch.float16
     result = out if out is not None else torch.empty((m, n), dtype=torch.float32, device=a.device)
 
-    _torch_sync(a_c, b_c, result)
+    stream_ptr = _current_cuda_stream_ptr(a_c)
     ts.matmul_ptr(
         extract_cuda_ptr(a_c),
         extract_cuda_ptr(b_c),
@@ -123,6 +110,7 @@ def tessera_matmul(
         int(k),
         use_tensor_cores=use_tc,
         activation=activation,
+        stream_ptr=stream_ptr,
     )
     if out is None and use_tc:
         return result.to(a.dtype)  # keep torch.matmul's dtype contract
@@ -148,7 +136,7 @@ def tessera_flash_attention(q, k, v, is_causal: bool = False):
     v_c = v.contiguous().float()
     out = torch.empty_like(q_c)
 
-    _torch_sync(q_c, k_c, v_c, out)
+    stream_ptr = _current_cuda_stream_ptr(q_c)
     ts.flash_attention_ptr(
         extract_cuda_ptr(q_c),
         extract_cuda_ptr(k_c),
@@ -159,6 +147,7 @@ def tessera_flash_attention(q, k, v, is_causal: bool = False):
         int(seq_len),
         int(head_dim),
         is_causal=is_causal,
+        stream_ptr=stream_ptr,
     )
     return out.to(q.dtype)
 
@@ -198,7 +187,7 @@ def tessera_rmsnorm(x, weight, eps: float = 1e-5):
     w_c = weight.contiguous().float()
     out = torch.empty_like(x_c)
 
-    _torch_sync(x_c, w_c, out)
+    stream_ptr = _current_cuda_stream_ptr(x_c)
     ts.rmsnorm_ptr(
         extract_cuda_ptr(x_c),
         extract_cuda_ptr(w_c),
@@ -206,6 +195,7 @@ def tessera_rmsnorm(x, weight, eps: float = 1e-5):
         int(num_rows),
         int(hidden_dim),
         eps=eps,
+        stream_ptr=stream_ptr,
     )
     return out.view(orig_shape).to(x.dtype)
 
@@ -219,12 +209,13 @@ def tessera_swiglu(x, gate):
     x_c = x.contiguous().float()
     g_c = gate.contiguous().float()
     out = torch.empty_like(x_c)
-    _torch_sync(x_c, g_c, out)
+    stream_ptr = _current_cuda_stream_ptr(x_c)
     ts.swiglu_ptr(
         extract_cuda_ptr(x_c),
         extract_cuda_ptr(g_c),
         extract_cuda_ptr(out),
         int(x_c.numel()),
+        stream_ptr=stream_ptr,
     )
     return out.to(x.dtype)
 

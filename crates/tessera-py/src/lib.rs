@@ -4,6 +4,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use tessera_backend_metal::MetalGenerator;
@@ -13,7 +14,70 @@ use tessera_ir::{
     Activation, DType, FlashAttentionConfig, GemmConfig, RMSNormConfig, SwiGLUConfig,
 };
 use tessera_runtime::autotune::Autotuner;
-use tessera_runtime::GpuContext;
+use tessera_runtime::cuda_driver::CUstream;
+use tessera_runtime::{GpuContext, GpuKernel, KernelCache, KernelCacheKey};
+
+struct PyRuntimeState {
+    gpu: GpuContext,
+    cache: KernelCache,
+}
+
+static RUNTIME_STATE: OnceLock<PyRuntimeState> = OnceLock::new();
+
+fn get_runtime() -> PyResult<&'static PyRuntimeState> {
+    if let Some(state) = RUNTIME_STATE.get() {
+        state
+            .gpu
+            .ensure_current()
+            .map_err(|e| PyRuntimeError::new_err(e))?;
+        return Ok(state);
+    }
+    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
+    let state = PyRuntimeState {
+        gpu,
+        cache: KernelCache::new(),
+    };
+    let _ = RUNTIME_STATE.set(state);
+    let state = RUNTIME_STATE
+        .get()
+        .ok_or_else(|| PyRuntimeError::new_err("Failed to initialize Tessera runtime state"))?;
+    state
+        .gpu
+        .ensure_current()
+        .map_err(|e| PyRuntimeError::new_err(e))?;
+    Ok(state)
+}
+
+fn launch_ptr_kernel(
+    gpu: &GpuContext,
+    kernel: &Arc<GpuKernel>,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    args: &mut [*mut c_void],
+    stream_ptr: Option<u64>,
+) -> PyResult<()> {
+    match stream_ptr {
+        Some(ptr) => unsafe {
+            kernel
+                .launch_on_stream(grid, block, 0, ptr as CUstream, args)
+                .map_err(|e| PyRuntimeError::new_err(e))?;
+        },
+        None => {
+            unsafe {
+                kernel
+                    .launch(grid, block, 0, args)
+                    .map_err(|e| PyRuntimeError::new_err(e))?;
+            }
+            gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
+        }
+    }
+    Ok(())
+}
+
+#[pyfunction]
+fn cache_len() -> usize {
+    RUNTIME_STATE.get().map(|s| s.cache.len()).unwrap_or(0)
+}
 
 #[pyfunction]
 fn version() -> &'static str {
@@ -800,7 +864,7 @@ fn get_cuda_ptr(obj: &Bound<'_, PyAny>) -> PyResult<u64> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (a_ptr, b_ptr, c_ptr, m, n, k, use_tensor_cores=None, activation=None))]
+#[pyo3(signature = (a_ptr, b_ptr, c_ptr, m, n, k, use_tensor_cores=None, activation=None, stream_ptr=None))]
 fn matmul_ptr(
     _py: Python<'_>,
     mut a_ptr: u64,
@@ -811,35 +875,70 @@ fn matmul_ptr(
     mut k: u32,
     use_tensor_cores: Option<bool>,
     activation: Option<&str>,
+    stream_ptr: Option<u64>,
 ) -> PyResult<()> {
     if a_ptr == 0 || b_ptr == 0 || c_ptr == 0 {
         return Err(PyRuntimeError::new_err(
             "Null CUDA pointer passed to matmul_ptr",
         ));
     }
-    let act = parse_activation(activation)?;
-    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
-    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
-
-    let want_tc = use_tensor_cores.unwrap_or(false);
-    if want_tc && !(m % 16 == 0 && n % 16 == 0 && k % 16 == 0) {
-        // The pointers hold FP16 data: falling back to the FP32 kernel would read
-        // them with the wrong element size.
-        return Err(PyRuntimeError::new_err(
-            "tensor-core (FP16) matmul_ptr requires m, n and k to be multiples of 16",
-        ));
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(());
     }
-    let use_tc = want_tc;
-    let (ptx_code, kernel_name, grid_dim, block_dim) = if use_tc {
-        let kernel_name = "tessera_tc_gemm_ptr";
-        let use_mw = m >= 64 && n >= 64 && m % 64 == 0 && n % 64 == 0;
+    let act = parse_activation(activation)?;
+    let rt = get_runtime()?;
+    let target_sm = rt.gpu.ptx_target_sm();
+    let want_tc = use_tensor_cores.unwrap_or(false);
+
+    let (kernel_name, tile_tag, dtype_tag, grid_dim, block_dim, emit_fn): (
+        &'static str,
+        &'static str,
+        &'static str,
+        (u32, u32, u32),
+        (u32, u32, u32),
+        Box<dyn FnOnce() -> String>,
+    ) = if m <= 8 {
+        let dtype_e = if want_tc { DType::F16 } else { DType::F32 };
+        let dtype_tag = if want_tc { "f16" } else { "f32" };
+        let kname = if want_tc {
+            "tessera_gemv_f16_ptr"
+        } else {
+            "tessera_gemv_f32_ptr"
+        };
         let config = GemmConfig {
-            block_m: if use_mw { 64 } else { 16 },
-            block_n: if use_mw { 64 } else { 16 },
+            block_m: 1,
+            block_n: 128,
+            block_k: 1,
+            warp_m: 1,
+            warp_n: 32,
+            num_threads: 128,
+            a_dtype: dtype_e,
+            b_dtype: dtype_e,
+            c_dtype: DType::F32,
+            acc_dtype: DType::F32,
+            use_swizzle: false,
+            use_tensor_cores: false,
+            activation: act,
+        };
+        let grid = ((n + 127) / 128, m, 1u32);
+        let block = (128u32, 1u32, 1u32);
+        (
+            kname,
+            "gemv_1x128",
+            dtype_tag,
+            grid,
+            block,
+            Box::new(move || PtxGenerator::new(target_sm).emit_gemv_decode(kname, &config)),
+        )
+    } else if want_tc && n % 8 == 0 && k % 8 == 0 && target_sm >= 80 {
+        let kname = "tessera_tc_mw_gemm_ptr";
+        let config = GemmConfig {
+            block_m: 64,
+            block_n: 64,
             block_k: 16,
             warp_m: 32,
             warp_n: 32,
-            num_threads: if use_mw { 128 } else { 32 },
+            num_threads: 128,
             a_dtype: DType::F16,
             b_dtype: DType::F16,
             c_dtype: DType::F32,
@@ -848,16 +947,55 @@ fn matmul_ptr(
             use_tensor_cores: true,
             activation: act,
         };
-        let code = ptx_gen.emit_async_tensor_core_gemm(kernel_name, &config);
-        let grid = if use_mw {
-            (n / 64, m / 64, 1u32)
-        } else {
-            (n / 16, m / 16, 1u32)
+        let grid = ((n + 63) / 64, (m + 63) / 64, 1u32);
+        let block = (128u32, 1u32, 1u32);
+        (
+            kname,
+            "tc_mw_64x64",
+            "f16",
+            grid,
+            block,
+            Box::new(move || {
+                PtxGenerator::new(target_sm).emit_multiwarp_async_gemm(kname, &config)
+            }),
+        )
+    } else if want_tc && m % 16 == 0 && n % 16 == 0 && k % 16 == 0 {
+        let kname = "tessera_tc_gemm_ptr";
+        let config = GemmConfig {
+            block_m: 16,
+            block_n: 16,
+            block_k: 16,
+            warp_m: 16,
+            warp_n: 16,
+            num_threads: 32,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            c_dtype: DType::F32,
+            acc_dtype: DType::F32,
+            use_swizzle: true,
+            use_tensor_cores: true,
+            activation: act,
         };
-        let block = (config.num_threads as u32, 1u32, 1u32);
-        (code, kernel_name, grid, block)
+        let grid = (n / 16, m / 16, 1u32);
+        let block = (32u32, 1u32, 1u32);
+        (
+            kname,
+            "tc_16x16",
+            "f16",
+            grid,
+            block,
+            Box::new(move || {
+                PtxGenerator::new(target_sm).emit_async_tensor_core_gemm(kname, &config)
+            }),
+        )
     } else {
-        let kernel_name = "tessera_tiled_gemm_ptr";
+        let dtype_e = if want_tc { DType::F16 } else { DType::F32 };
+        let dtype_tag = if want_tc { "f16" } else { "f32" };
+        let kname = if want_tc {
+            "tessera_tiled_f16_gemm_ptr"
+        } else {
+            "tessera_tiled_gemm_ptr"
+        };
         let config = GemmConfig {
             block_m: 16,
             block_n: 16,
@@ -865,25 +1003,35 @@ fn matmul_ptr(
             warp_m: 16,
             warp_n: 16,
             num_threads: 256,
-            a_dtype: DType::F32,
-            b_dtype: DType::F32,
+            a_dtype: dtype_e,
+            b_dtype: dtype_e,
             c_dtype: DType::F32,
             acc_dtype: DType::F32,
             use_swizzle: true,
             use_tensor_cores: false,
             activation: act,
         };
-        let code = ptx_gen.emit_tiled_gemm(kernel_name, &config);
         let grid = ((n + 15) / 16, (m + 15) / 16, 1u32);
         let block = (16u32, 16u32, 1u32);
-        (code, kernel_name, grid, block)
+        (
+            kname,
+            "tiled_16x16",
+            dtype_tag,
+            grid,
+            block,
+            Box::new(move || PtxGenerator::new(target_sm).emit_tiled_gemm(kname, &config)),
+        )
     };
 
-    let module = gpu
-        .load_ptx(&ptx_code)
-        .map_err(|e| PyRuntimeError::new_err(e))?;
-    let kernel = module
-        .get_kernel(kernel_name)
+    let key = KernelCacheKey::new(
+        "matmul",
+        dtype_tag,
+        format!("{}_{:?}", tile_tag, act),
+        target_sm,
+    );
+    let kernel = rt
+        .cache
+        .get_or_compile(&rt.gpu, key, kernel_name, emit_fn)
         .map_err(|e| PyRuntimeError::new_err(e))?;
 
     let mut args: [*mut c_void; 6] = [
@@ -895,17 +1043,11 @@ fn matmul_ptr(
         &mut k as *mut _ as *mut c_void,
     ];
 
-    unsafe {
-        kernel
-            .launch(grid_dim, block_dim, 0, &mut args)
-            .map_err(|e| PyRuntimeError::new_err(e))?;
-    }
-    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
-    Ok(())
+    launch_ptr_kernel(&rt.gpu, &kernel, grid_dim, block_dim, &mut args, stream_ptr)
 }
 
 #[pyfunction]
-#[pyo3(signature = (q_ptr, k_ptr, v_ptr, out_ptr, batch_size, num_heads, seq_len, head_dim, is_causal=None))]
+#[pyo3(signature = (q_ptr, k_ptr, v_ptr, out_ptr, batch_size, num_heads, seq_len, head_dim, is_causal=None, stream_ptr=None))]
 fn flash_attention_ptr(
     _py: Python<'_>,
     mut q_ptr: u64,
@@ -917,28 +1059,37 @@ fn flash_attention_ptr(
     mut seq_len: u32,
     mut head_dim: u32,
     is_causal: Option<bool>,
+    stream_ptr: Option<u64>,
 ) -> PyResult<()> {
     if q_ptr == 0 || k_ptr == 0 || v_ptr == 0 || out_ptr == 0 {
         return Err(PyRuntimeError::new_err(
             "Null CUDA pointer passed to flash_attention_ptr",
         ));
     }
-    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
-    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
+    let rt = get_runtime()?;
+    let target_sm = rt.gpu.ptx_target_sm();
     let kernel_name = "tessera_flash_attention_ptr";
+    let causal = is_causal.unwrap_or(false);
 
     let config = FlashAttentionConfig {
         batch_size: batch_size as usize,
         num_heads: num_heads as usize,
         seq_len: seq_len as usize,
         head_dim: head_dim as usize,
-        is_causal: is_causal.unwrap_or(false),
+        is_causal: causal,
     };
 
-    let ptx = ptx_gen.emit_flash_attention(kernel_name, &config);
-    let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
-    let kernel = module
-        .get_kernel(kernel_name)
+    let key = KernelCacheKey::new(
+        "flash_attention",
+        "f32",
+        format!("causal_{}", causal),
+        target_sm,
+    );
+    let kernel = rt
+        .cache
+        .get_or_compile(&rt.gpu, key, kernel_name, || {
+            PtxGenerator::new(target_sm).emit_flash_attention(kernel_name, &config)
+        })
         .map_err(|e| PyRuntimeError::new_err(e))?;
 
     let grid = (seq_len, batch_size * num_heads, 1u32);
@@ -953,17 +1104,11 @@ fn flash_attention_ptr(
         &mut head_dim as *mut _ as *mut c_void,
     ];
 
-    unsafe {
-        kernel
-            .launch(grid, block, 0, &mut args)
-            .map_err(|e| PyRuntimeError::new_err(e))?;
-    }
-    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
-    Ok(())
+    launch_ptr_kernel(&rt.gpu, &kernel, grid, block, &mut args, stream_ptr)
 }
 
 #[pyfunction]
-#[pyo3(signature = (in_ptr, weight_ptr, out_ptr, num_rows, hidden_dim, eps=None))]
+#[pyo3(signature = (in_ptr, weight_ptr, out_ptr, num_rows, hidden_dim, eps=None, stream_ptr=None))]
 fn rmsnorm_ptr(
     _py: Python<'_>,
     mut in_ptr: u64,
@@ -972,25 +1117,34 @@ fn rmsnorm_ptr(
     num_rows: u32,
     mut hidden_dim: u32,
     eps: Option<f32>,
+    stream_ptr: Option<u64>,
 ) -> PyResult<()> {
     if in_ptr == 0 || weight_ptr == 0 || out_ptr == 0 {
         return Err(PyRuntimeError::new_err(
             "Null CUDA pointer passed to rmsnorm_ptr",
         ));
     }
-    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
+    let rt = get_runtime()?;
+    let target_sm = rt.gpu.ptx_target_sm();
     let kernel_name = "tessera_rmsnorm_ptr";
+    let eps_val = eps.unwrap_or(1e-5);
     let config = RMSNormConfig {
         num_rows: num_rows as usize,
         hidden_dim: hidden_dim as usize,
-        eps: eps.unwrap_or(1e-5),
+        eps: eps_val,
     };
 
-    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
-    let ptx = ptx_gen.emit_rmsnorm(kernel_name, &config);
-    let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
-    let kernel = module
-        .get_kernel(kernel_name)
+    let key = KernelCacheKey::new(
+        "rmsnorm",
+        "f32",
+        format!("eps_{:#x}", eps_val.to_bits()),
+        target_sm,
+    );
+    let kernel = rt
+        .cache
+        .get_or_compile(&rt.gpu, key, kernel_name, || {
+            PtxGenerator::new(target_sm).emit_rmsnorm(kernel_name, &config)
+        })
         .map_err(|e| PyRuntimeError::new_err(e))?;
 
     let grid = (num_rows, 1u32, 1u32);
@@ -1003,39 +1157,37 @@ fn rmsnorm_ptr(
         &mut hidden_dim as *mut _ as *mut c_void,
     ];
 
-    unsafe {
-        kernel
-            .launch(grid, block, 0, &mut args)
-            .map_err(|e| PyRuntimeError::new_err(e))?;
-    }
-    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
-    Ok(())
+    launch_ptr_kernel(&rt.gpu, &kernel, grid, block, &mut args, stream_ptr)
 }
 
 #[pyfunction]
+#[pyo3(signature = (x_ptr, gate_ptr, out_ptr, n, stream_ptr=None))]
 fn swiglu_ptr(
     _py: Python<'_>,
     mut x_ptr: u64,
     mut gate_ptr: u64,
     mut out_ptr: u64,
     mut n: u32,
+    stream_ptr: Option<u64>,
 ) -> PyResult<()> {
     if x_ptr == 0 || gate_ptr == 0 || out_ptr == 0 {
         return Err(PyRuntimeError::new_err(
             "Null CUDA pointer passed to swiglu_ptr",
         ));
     }
-    let gpu = GpuContext::init_current().map_err(|e| PyRuntimeError::new_err(e))?;
+    let rt = get_runtime()?;
+    let target_sm = rt.gpu.ptx_target_sm();
     let kernel_name = "tessera_swiglu_ptr";
     let config = SwiGLUConfig {
         num_elements: n as usize,
     };
 
-    let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
-    let ptx = ptx_gen.emit_swiglu(kernel_name, &config);
-    let module = gpu.load_ptx(&ptx).map_err(|e| PyRuntimeError::new_err(e))?;
-    let kernel = module
-        .get_kernel(kernel_name)
+    let key = KernelCacheKey::new("swiglu", "f32", "default", target_sm);
+    let kernel = rt
+        .cache
+        .get_or_compile(&rt.gpu, key, kernel_name, || {
+            PtxGenerator::new(target_sm).emit_swiglu(kernel_name, &config)
+        })
         .map_err(|e| PyRuntimeError::new_err(e))?;
 
     let grid = ((n + 255) / 256, 1u32, 1u32);
@@ -1048,18 +1200,13 @@ fn swiglu_ptr(
         &mut n as *mut _ as *mut c_void,
     ];
 
-    unsafe {
-        kernel
-            .launch(grid, block, 0, &mut args)
-            .map_err(|e| PyRuntimeError::new_err(e))?;
-    }
-    gpu.sync().map_err(|e| PyRuntimeError::new_err(e))?;
-    Ok(())
+    launch_ptr_kernel(&rt.gpu, &kernel, grid, block, &mut args, stream_ptr)
 }
 
 #[pymodule]
 fn tessera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(cache_len, m)?)?;
     m.add_function(wrap_pyfunction!(device_info, m)?)?;
     m.add_function(wrap_pyfunction!(compile_ptx, m)?)?;
     m.add_function(wrap_pyfunction!(compile_vulkan, m)?)?;
