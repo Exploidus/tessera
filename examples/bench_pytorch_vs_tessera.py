@@ -15,7 +15,58 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 import tessera_torch as tt  # noqa: E402
 
 try:
-    import triton  # type: ignore  # noqa: F401
+    import importlib.util
+
+    # On Windows with user-site triton-windows, set CUDA_PATH before importing triton
+    # so its cached find_cuda() sees the bundled CUDA headers and libs.
+    if os.name == "nt" and "CUDA_PATH" not in os.environ and "CUDA_HOME" not in os.environ:
+        _spec = importlib.util.find_spec("triton")
+        if _spec and _spec.submodule_search_locations:
+            _bundled = os.path.join(_spec.submodule_search_locations[0], "backends", "nvidia")
+            if os.path.isdir(_bundled):
+                os.environ["CUDA_PATH"] = _bundled
+
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _triton_gemm_kernel(
+        a_ptr, b_ptr, c_ptr,
+        M, N, K,
+        stride_am, stride_ak,
+        stride_bk, stride_bn,
+        stride_cm, stride_cn,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        a_ptrs = a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(0, K, BLOCK_K):
+            a = tl.load(a_ptrs, mask=(offs_m[:, None] < M) & (k + offs_k[None, :] < K), other=0.0)
+            b = tl.load(b_ptrs, mask=(k + offs_k[:, None] < K) & (offs_n[None, :] < N), other=0.0)
+            acc += tl.dot(a, b)
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        c_ptrs = c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn
+        tl.store(c_ptrs, acc.to(tl.float16), mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
+
+    def triton_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        M, K = a.shape
+        _, N = b.shape
+        c = torch.empty((M, N), device=a.device, dtype=torch.float16)
+        grid = (triton.cdiv(M, 64), triton.cdiv(N, 64))
+        _triton_gemm_kernel[grid](
+            a, b, c, M, N, K,
+            a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
+            BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, num_warps=4, num_stages=3,
+        )
+        return c
+
     HAS_TRITON = True
 except ImportError:
     HAS_TRITON = False
@@ -40,9 +91,13 @@ def main():
 
     dev = torch.device("cuda")
     print(f"Device: {torch.cuda.get_device_name(0)} | PyTorch: {torch.__version__} | Triton: {HAS_TRITON}")
-    print("-" * 82)
-    print(f"{'Workload':<28} | {'Tessera':>16} | {'PyTorch':>16} | {'Max Err':>10}")
-    print("-" * 82)
+    sep = "-" * (101 if HAS_TRITON else 82)
+    print(sep)
+    if HAS_TRITON:
+        print(f"{'Workload':<28} | {'Tessera':>16} | {'PyTorch':>16} | {'Triton':>16} | {'Max Err':>10}")
+    else:
+        print(f"{'Workload':<28} | {'Tessera':>16} | {'PyTorch':>16} | {'Max Err':>10}")
+    print(sep)
 
     # 1. FP16 GEMM (512, 1024, 2048)
     for dim in (512, 1024, 2048):
@@ -52,11 +107,16 @@ def main():
         t_ts = bench(lambda: tt.tessera_matmul(a, b))
         t_pt = bench(lambda: torch.matmul(a, b))
         flops = 2.0 * (dim ** 3)
+        if HAS_TRITON:
+            t_tr = bench(lambda: triton_matmul(a, b))
+            tr_col = f" | {flops / t_tr / 1e12:>6.2f} TF ({t_tr*1e6:5.0f}us)"
+        else:
+            tr_col = ""
         print(
             f"{f'FP16 GEMM {dim}x{dim}':<28} | "
             f"{flops / t_ts / 1e12:>6.2f} TF ({t_ts*1e6:5.0f}us) | "
-            f"{flops / t_pt / 1e12:>6.2f} TF ({t_pt*1e6:5.0f}us) | "
-            f"{err:>10.5f}"
+            f"{flops / t_pt / 1e12:>6.2f} TF ({t_pt*1e6:5.0f}us)"
+            f"{tr_col} | {err:>10.5f}"
         )
 
     # 2. LLM Decode GEMV (1x4096x4096)
@@ -65,11 +125,12 @@ def main():
     err_g = (tt.tessera_matmul(ad, bd) - torch.matmul(ad, bd)).abs().max().item()
     t_gd = bench(lambda: tt.tessera_matmul(ad, bd))
     t_gp = bench(lambda: torch.matmul(ad, bd))
+    tr_na = f" | {'N/A':>16}" if HAS_TRITON else ""
     print(
         f"{'FP16 GEMV 1x4096x4096':<28} | "
         f"{t_gd * 1e6:>12.1f} us  | "
-        f"{t_gp * 1e6:>12.1f} us  | "
-        f"{err_g:>10.5f}"
+        f"{t_gp * 1e6:>12.1f} us "
+        f"{tr_na} | {err_g:>10.5f}"
     )
 
     # 3. Causal FlashAttention-2 (1, 8, 128, 64)
@@ -85,10 +146,10 @@ def main():
     print(
         f"{'Causal FA2 (1,8,128,64)':<28} | "
         f"{t_fa_ts * 1e6:>12.1f} us  | "
-        f"{t_fa_pt * 1e6:>12.1f} us  | "
-        f"{err_fa:>10.6f}"
+        f"{t_fa_pt * 1e6:>12.1f} us "
+        f"{tr_na} | {err_fa:>10.6f}"
     )
-    print("-" * 82)
+    print(sep)
 
 
 if __name__ == "__main__":
