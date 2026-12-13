@@ -7,7 +7,10 @@ targets = [
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # tessera-py uses pyo3 0.23.5 for ABI3 compatibility and never calls PyCFunction::new_closure.
+    "RUSTSEC-2026-0177",
+]
 
 [licenses]
 version = 2
