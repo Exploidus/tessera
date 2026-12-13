@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let dtype = match data[1] % 5 {
         0 => DType::F16,
-        1 => DType::BF16,
+        1 if sm >= 80 => DType::BF16,
         2 => DType::F32,
         3 if sm >= 89 => DType::F8E4M3,
         4 if sm >= 80 => DType::I4,
