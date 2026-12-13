@@ -52,7 +52,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let ptx_gen = PtxGenerator::new(sm);
-    let _ = ptx_gen.try_compile(&KernelModule::with_gemm("fuzz_tc", cfg));
+    let _ = ptx_gen.try_compile(&KernelModule::with_gemm("fuzz_tc", cfg.clone()));
     let _ = ptx_gen.emit_gemv_decode("fuzz_gemv", &cfg);
     if sm >= 90 {
         let _ = ptx_gen.emit_hopper_wgmma_gemm("fuzz_wgmma", &cfg);
