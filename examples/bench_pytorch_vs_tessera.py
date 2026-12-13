@@ -133,7 +133,24 @@ def main():
         f"{tr_na} | {err_g:>10.5f}"
     )
 
-    # 3. Causal FlashAttention-2 (1, 8, 128, 64)
+    # 3. Causal FlashAttention-2 (FP16 Tensor Core & FP32)
+    for seq_len in (128, 512):
+        q16 = torch.randn(1, 8, seq_len, 64, device=dev, dtype=torch.float16) * 0.2
+        k16 = torch.randn(1, 8, seq_len, 64, device=dev, dtype=torch.float16) * 0.2
+        v16 = torch.randn(1, 8, seq_len, 64, device=dev, dtype=torch.float16) * 0.2
+        err_fa16 = (
+            tt.tessera_flash_attention(q16, k16, v16, is_causal=True)
+            - F.scaled_dot_product_attention(q16, k16, v16, is_causal=True)
+        ).abs().max().item()
+        t_fa16_ts = bench(lambda: tt.tessera_flash_attention(q16, k16, v16, is_causal=True))
+        t_fa16_pt = bench(lambda: F.scaled_dot_product_attention(q16, k16, v16, is_causal=True))
+        print(
+            f"{f'FP16 FA2 (1,8,{seq_len},64)':<28} | "
+            f"{t_fa16_ts * 1e6:>12.1f} us  | "
+            f"{t_fa16_pt * 1e6:>12.1f} us "
+            f"{tr_na} | {err_fa16:>10.6f}"
+        )
+
     q = torch.randn(1, 8, 128, 64, device=dev, dtype=torch.float32) * 0.2
     k = torch.randn(1, 8, 128, 64, device=dev, dtype=torch.float32) * 0.2
     v = torch.randn(1, 8, 128, 64, device=dev, dtype=torch.float32) * 0.2

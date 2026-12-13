@@ -554,8 +554,23 @@ impl PtxGenerator {
         ptx.push('\n');
 
         ptx.push_str("    mov.u32 %r6, %ctaid.y;\n");
-        ptx.push_str(&format!("    mul.lo.u32 %r4, %r6, {};\n", bm));
         ptx.push_str("    mov.u32 %r7, %ctaid.x;\n");
+        if config.use_swizzle {
+            // 2D CTA swizzling (GROUP_M = 8) for L2 cache locality across A/B tiles.
+            ptx.push_str("    mov.u32 %r8, %nctaid.y;\n");
+            ptx.push_str("    mov.u32 %r9, %nctaid.x;\n");
+            ptx.push_str("    mad.lo.u32 %r15, %r6, %r9, %r7;\n");
+            ptx.push_str("    shl.b32 %r20, %r9, 3;\n");
+            ptx.push_str("    div.u32 %r21, %r15, %r20;\n");
+            ptx.push_str("    shl.b32 %r21, %r21, 3;\n");
+            ptx.push_str("    sub.u32 %r22, %r8, %r21;\n");
+            ptx.push_str("    min.u32 %r22, %r22, 8;\n");
+            ptx.push_str("    rem.u32 %r23, %r15, %r22;\n");
+            ptx.push_str("    add.u32 %r6, %r21, %r23;\n");
+            ptx.push_str("    rem.u32 %r24, %r15, %r20;\n");
+            ptx.push_str("    div.u32 %r7, %r24, %r22;\n");
+        }
+        ptx.push_str(&format!("    mul.lo.u32 %r4, %r6, {};\n", bm));
         ptx.push_str(&format!("    mul.lo.u32 %r5, %r7, {};\n", bn));
 
         ptx.push_str("    mov.u32 %r10, %tid.x;\n");
@@ -827,7 +842,7 @@ impl PtxGenerator {
             ptx.push_str("    setp.lt.u32 %p8, %r47, %r3;\n");
             ptx.push_str("    and.pred %p7, %p7, %p8;\n");
             ptx.push_str("    selp.u32 %r58, 16, 0, %p7;\n"); // src-size 0 => smem chunk zero-filled
-            ptx.push_str("    cp.async.ca.shared.global [%r45], [%rd20], 16, %r58;\n");
+            ptx.push_str("    cp.async.cg.shared.global [%r45], [%rd20], 16, %r58;\n");
         }
 
         let b_chunks = 16 * (bn / 8);
@@ -860,7 +875,7 @@ impl PtxGenerator {
             ptx.push_str("    setp.lt.u32 %p10, %r56, %r2;\n");
             ptx.push_str("    and.pred %p9, %p9, %p10;\n");
             ptx.push_str("    selp.u32 %r59, 16, 0, %p9;\n");
-            ptx.push_str("    cp.async.ca.shared.global [%r53], [%rd21], 16, %r59;\n");
+            ptx.push_str("    cp.async.cg.shared.global [%r53], [%rd21], 16, %r59;\n");
         }
     }
 
@@ -1147,6 +1162,12 @@ impl PtxGenerator {
     pub fn emit_gemv_decode(&self, kernel_name: &str, config: &GemmConfig) -> String {
         let is_f16 = config.a_dtype == DType::F16;
         let elem_bytes = if is_f16 { 2 } else { 4 };
+        let bn = if config.num_threads == 64 {
+            64u32
+        } else {
+            128u32
+        };
+        let bn_shift = if bn == 64 { 6 } else { 7 };
 
         let mut ptx = String::with_capacity(2048);
         ptx.push_str(".version 8.0\n");
@@ -1161,13 +1182,13 @@ impl PtxGenerator {
         ptx.push_str("    .param .u32 param_n,\n");
         ptx.push_str("    .param .u32 param_k\n");
         ptx.push_str(")\n");
-        ptx.push_str(".maxntid 128, 1, 1\n");
+        ptx.push_str(&format!(".maxntid {}, 1, 1\n", bn));
         ptx.push_str("{\n");
-        ptx.push_str("    .reg .pred %p<4>;\n");
+        ptx.push_str("    .reg .pred %p<5>;\n");
         if is_f16 {
             ptx.push_str("    .reg .b16 %h<4>;\n");
         }
-        ptx.push_str("    .reg .b32 %r<16>;\n");
+        ptx.push_str("    .reg .b32 %r<18>;\n");
         ptx.push_str("    .reg .b64 %rd<20>;\n");
         ptx.push_str("    .reg .f32 %f<16>;\n\n");
 
@@ -1178,10 +1199,10 @@ impl PtxGenerator {
         ptx.push_str("    ld.param.u32 %r2,  [param_n];\n");
         ptx.push_str("    ld.param.u32 %r3,  [param_k];\n\n");
 
-        // row = ctaid.y, col = ctaid.x * 128 + tid.x
+        // row = ctaid.y, col = ctaid.x * bn + tid.x
         ptx.push_str("    mov.u32 %r4, %ctaid.y;\n");
         ptx.push_str("    mov.u32 %r5, %ctaid.x;\n");
-        ptx.push_str("    shl.b32 %r5, %r5, 7;\n");
+        ptx.push_str(&format!("    shl.b32 %r5, %r5, {};\n", bn_shift));
         ptx.push_str("    mov.u32 %r6, %tid.x;\n");
         ptx.push_str("    add.u32 %r5, %r5, %r6;\n");
         ptx.push_str("    setp.ge.u32 %p1, %r4, %r1;\n");
@@ -1205,6 +1226,11 @@ impl PtxGenerator {
         ptx.push_str("    add.u64 %rd8, %rd6, %rd6;\n"); // 2 * step_b
         ptx.push_str("    add.u64 %rd9, %rd8, %rd6;\n"); // 3 * step_b
         ptx.push_str("    shl.b64 %rd10, %rd6, 2;\n"); // 4 * step_b
+        if is_f16 {
+            ptx.push_str("    and.b64 %rd14, %rd4, 7;\n");
+            ptx.push_str("    setp.eq.u64 %p4, %rd14, 0;\n");
+            ptx.push_str("    @%p4 bra $gemv_loop4_vec;\n");
+        }
 
         // 4x K-unrolled loop with independent accumulators for ILP
         ptx.push_str("$gemv_loop4:\n");
@@ -1213,38 +1239,38 @@ impl PtxGenerator {
         ptx.push_str("    @%p3 bra $gemv_tail;\n");
 
         if is_f16 {
-            ptx.push_str("    ld.global.u16 %h0, [%rd4];\n");
-            ptx.push_str("    ld.global.u16 %h1, [%rd4+2];\n");
-            ptx.push_str("    ld.global.u16 %h2, [%rd4+4];\n");
-            ptx.push_str("    ld.global.u16 %h3, [%rd4+6];\n");
+            ptx.push_str("    ld.global.nc.u16 %h0, [%rd4];\n");
+            ptx.push_str("    ld.global.nc.u16 %h1, [%rd4+2];\n");
+            ptx.push_str("    ld.global.nc.u16 %h2, [%rd4+4];\n");
+            ptx.push_str("    ld.global.nc.u16 %h3, [%rd4+6];\n");
             ptx.push_str("    cvt.f32.f16 %f1, %h0;\n");
             ptx.push_str("    cvt.f32.f16 %f2, %h1;\n");
             ptx.push_str("    cvt.f32.f16 %f3, %h2;\n");
             ptx.push_str("    cvt.f32.f16 %f4, %h3;\n");
 
-            ptx.push_str("    ld.global.u16 %h0, [%rd5];\n");
+            ptx.push_str("    ld.global.nc.u16 %h0, [%rd5];\n");
             ptx.push_str("    add.u64 %rd11, %rd5, %rd6;\n");
-            ptx.push_str("    ld.global.u16 %h1, [%rd11];\n");
+            ptx.push_str("    ld.global.nc.u16 %h1, [%rd11];\n");
             ptx.push_str("    add.u64 %rd12, %rd5, %rd8;\n");
-            ptx.push_str("    ld.global.u16 %h2, [%rd12];\n");
+            ptx.push_str("    ld.global.nc.u16 %h2, [%rd12];\n");
             ptx.push_str("    add.u64 %rd13, %rd5, %rd9;\n");
-            ptx.push_str("    ld.global.u16 %h3, [%rd13];\n");
+            ptx.push_str("    ld.global.nc.u16 %h3, [%rd13];\n");
             ptx.push_str("    cvt.f32.f16 %f5, %h0;\n");
             ptx.push_str("    cvt.f32.f16 %f6, %h1;\n");
             ptx.push_str("    cvt.f32.f16 %f7, %h2;\n");
             ptx.push_str("    cvt.f32.f16 %f8, %h3;\n");
         } else {
-            ptx.push_str("    ld.global.f32 %f1, [%rd4];\n");
-            ptx.push_str("    ld.global.f32 %f2, [%rd4+4];\n");
-            ptx.push_str("    ld.global.f32 %f3, [%rd4+8];\n");
-            ptx.push_str("    ld.global.f32 %f4, [%rd4+12];\n");
-            ptx.push_str("    ld.global.f32 %f5, [%rd5];\n");
+            ptx.push_str("    ld.global.nc.f32 %f1, [%rd4];\n");
+            ptx.push_str("    ld.global.nc.f32 %f2, [%rd4+4];\n");
+            ptx.push_str("    ld.global.nc.f32 %f3, [%rd4+8];\n");
+            ptx.push_str("    ld.global.nc.f32 %f4, [%rd4+12];\n");
+            ptx.push_str("    ld.global.nc.f32 %f5, [%rd5];\n");
             ptx.push_str("    add.u64 %rd11, %rd5, %rd6;\n");
-            ptx.push_str("    ld.global.f32 %f6, [%rd11];\n");
+            ptx.push_str("    ld.global.nc.f32 %f6, [%rd11];\n");
             ptx.push_str("    add.u64 %rd12, %rd5, %rd8;\n");
-            ptx.push_str("    ld.global.f32 %f7, [%rd12];\n");
+            ptx.push_str("    ld.global.nc.f32 %f7, [%rd12];\n");
             ptx.push_str("    add.u64 %rd13, %rd5, %rd9;\n");
-            ptx.push_str("    ld.global.f32 %f8, [%rd13];\n");
+            ptx.push_str("    ld.global.nc.f32 %f8, [%rd13];\n");
         }
         ptx.push_str("    fma.rn.f32 %f0,  %f1, %f5, %f0;\n");
         ptx.push_str("    fma.rn.f32 %f10, %f2, %f6, %f10;\n");
@@ -1254,6 +1280,40 @@ impl PtxGenerator {
         ptx.push_str("    add.u64 %rd5, %rd5, %rd10;\n");
         ptx.push_str("    mov.u32 %r8, %r10;\n");
         ptx.push_str("    bra $gemv_loop4;\n\n");
+
+        if is_f16 {
+            ptx.push_str("$gemv_loop4_vec:\n");
+            ptx.push_str("    add.u32 %r10, %r8, 4;\n");
+            ptx.push_str("    setp.gt.u32 %p3, %r10, %r3;\n");
+            ptx.push_str("    @%p3 bra $gemv_tail;\n");
+            ptx.push_str("    ld.global.nc.v2.u32 {%r16, %r17}, [%rd4];\n");
+            ptx.push_str("    mov.b32 {%h0, %h1}, %r16;\n");
+            ptx.push_str("    mov.b32 {%h2, %h3}, %r17;\n");
+            ptx.push_str("    cvt.f32.f16 %f1, %h0;\n");
+            ptx.push_str("    cvt.f32.f16 %f2, %h1;\n");
+            ptx.push_str("    cvt.f32.f16 %f3, %h2;\n");
+            ptx.push_str("    cvt.f32.f16 %f4, %h3;\n");
+
+            ptx.push_str("    ld.global.nc.u16 %h0, [%rd5];\n");
+            ptx.push_str("    add.u64 %rd11, %rd5, %rd6;\n");
+            ptx.push_str("    ld.global.nc.u16 %h1, [%rd11];\n");
+            ptx.push_str("    add.u64 %rd12, %rd5, %rd8;\n");
+            ptx.push_str("    ld.global.nc.u16 %h2, [%rd12];\n");
+            ptx.push_str("    add.u64 %rd13, %rd5, %rd9;\n");
+            ptx.push_str("    ld.global.nc.u16 %h3, [%rd13];\n");
+            ptx.push_str("    cvt.f32.f16 %f5, %h0;\n");
+            ptx.push_str("    cvt.f32.f16 %f6, %h1;\n");
+            ptx.push_str("    cvt.f32.f16 %f7, %h2;\n");
+            ptx.push_str("    cvt.f32.f16 %f8, %h3;\n");
+            ptx.push_str("    fma.rn.f32 %f0,  %f1, %f5, %f0;\n");
+            ptx.push_str("    fma.rn.f32 %f10, %f2, %f6, %f10;\n");
+            ptx.push_str("    fma.rn.f32 %f11, %f3, %f7, %f11;\n");
+            ptx.push_str("    fma.rn.f32 %f12, %f4, %f8, %f12;\n");
+            ptx.push_str("    add.u64 %rd4, %rd4, 8;\n");
+            ptx.push_str("    add.u64 %rd5, %rd5, %rd10;\n");
+            ptx.push_str("    mov.u32 %r8, %r10;\n");
+            ptx.push_str("    bra $gemv_loop4_vec;\n\n");
+        }
 
         ptx.push_str("$gemv_tail:\n");
         ptx.push_str("    setp.ge.u32 %p3, %r8, %r3;\n");
@@ -2283,7 +2343,7 @@ mod tests {
         assert!(ptx64.contains(".target sm_86"));
         assert!(ptx64.contains(".maxntid 128, 1, 1"));
         assert!(ptx64.contains(".shared .align 16 .b8 smem[12288]"));
-        assert!(ptx64.contains("cp.async.ca.shared.global"));
+        assert!(ptx64.contains("cp.async.cg.shared.global"));
         assert!(ptx64.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"));
         assert!(ptx64.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
 
@@ -2464,7 +2524,7 @@ mod tests {
         };
         let ptx = PtxGenerator::new(86).emit_tensor_core_gemm("mw", &cfg);
         assert!(!ptx.contains("cvta.shared"));
-        assert!(ptx.contains("cp.async.ca.shared.global [%r45], [%rd20], 16, %r58"));
+        assert!(ptx.contains("cp.async.cg.shared.global [%r45], [%rd20], 16, %r58"));
         // barrier between the last mma of an iteration and the next prefetch
         let last_mma = ptx.rfind("mma.sync.aligned.m16n8k16").unwrap();
         let tail = &ptx[last_mma..];

@@ -131,10 +131,11 @@ def tessera_flash_attention(q, k, v, is_causal: bool = False):
 
     import torch
     batch_size, num_heads, seq_len, head_dim = q.shape
-    q_c = q.contiguous().float()
-    k_c = k.contiguous().float()
-    v_c = v.contiguous().float()
-    out = torch.empty_like(q_c)
+    use_tc = q.dtype == torch.float16 and head_dim <= 64
+    q_c = q.contiguous() if use_tc else q.contiguous().float()
+    k_c = k.contiguous() if use_tc else k.contiguous().float()
+    v_c = v.contiguous() if use_tc else v.contiguous().float()
+    out = torch.empty((batch_size, num_heads, seq_len, head_dim), device=q.device, dtype=torch.float32)
 
     stream_ptr = _current_cuda_stream_ptr(q_c)
     ts.flash_attention_ptr(
@@ -148,6 +149,7 @@ def tessera_flash_attention(q, k, v, is_causal: bool = False):
         int(head_dim),
         is_causal=is_causal,
         stream_ptr=stream_ptr,
+        use_tensor_cores=use_tc,
     )
     return out.to(q.dtype)
 

@@ -907,11 +907,11 @@ fn matmul_ptr(
         };
         let config = GemmConfig {
             block_m: 1,
-            block_n: 128,
+            block_n: 64,
             block_k: 1,
             warp_m: 1,
             warp_n: 32,
-            num_threads: 128,
+            num_threads: 64,
             a_dtype: dtype_e,
             b_dtype: dtype_e,
             c_dtype: DType::F32,
@@ -920,25 +920,31 @@ fn matmul_ptr(
             use_tensor_cores: false,
             activation: act,
         };
-        let grid = ((n + 127) / 128, m, 1u32);
-        let block = (128u32, 1u32, 1u32);
+        let grid = ((n + 63) / 64, m, 1u32);
+        let block = (64u32, 1u32, 1u32);
         (
             kname,
-            "gemv_1x128",
+            "gemv_1x64",
             dtype_tag,
             grid,
             block,
             Box::new(move || PtxGenerator::new(target_sm).emit_gemv_decode(kname, &config)),
         )
     } else if want_tc && n % 8 == 0 && k % 8 == 0 && target_sm >= 80 {
-        let kname = "tessera_tc_mw_gemm_ptr";
+        let use_128 = m >= 2048 && n >= 2048;
+        let (bm, bn, threads, kname, tile_tag): (u32, u32, u32, &'static str, &'static str) =
+            if use_128 {
+                (128, 128, 256, "tessera_tc_mw128_gemm_ptr", "tc_mw_128x128")
+            } else {
+                (64, 64, 128, "tessera_tc_mw_gemm_ptr", "tc_mw_64x64")
+            };
         let config = GemmConfig {
-            block_m: 64,
-            block_n: 64,
+            block_m: bm as usize,
+            block_n: bn as usize,
             block_k: 16,
             warp_m: 32,
-            warp_n: 32,
-            num_threads: 128,
+            warp_n: if use_128 { 64 } else { 32 },
+            num_threads: threads as usize,
             a_dtype: DType::F16,
             b_dtype: DType::F16,
             c_dtype: DType::F32,
@@ -947,11 +953,11 @@ fn matmul_ptr(
             use_tensor_cores: true,
             activation: act,
         };
-        let grid = ((n + 63) / 64, (m + 63) / 64, 1u32);
-        let block = (128u32, 1u32, 1u32);
+        let grid = ((n + bn - 1) / bn, (m + bm - 1) / bm, 1u32);
+        let block = (threads, 1u32, 1u32);
         (
             kname,
-            "tc_mw_64x64",
+            tile_tag,
             "f16",
             grid,
             block,
@@ -1047,7 +1053,7 @@ fn matmul_ptr(
 }
 
 #[pyfunction]
-#[pyo3(signature = (q_ptr, k_ptr, v_ptr, out_ptr, batch_size, num_heads, seq_len, head_dim, is_causal=None, stream_ptr=None))]
+#[pyo3(signature = (q_ptr, k_ptr, v_ptr, out_ptr, batch_size, num_heads, seq_len, head_dim, is_causal=None, stream_ptr=None, use_tensor_cores=None))]
 fn flash_attention_ptr(
     _py: Python<'_>,
     mut q_ptr: u64,
@@ -1060,6 +1066,7 @@ fn flash_attention_ptr(
     mut head_dim: u32,
     is_causal: Option<bool>,
     stream_ptr: Option<u64>,
+    use_tensor_cores: Option<bool>,
 ) -> PyResult<()> {
     if q_ptr == 0 || k_ptr == 0 || v_ptr == 0 || out_ptr == 0 {
         return Err(PyRuntimeError::new_err(
@@ -1068,8 +1075,8 @@ fn flash_attention_ptr(
     }
     let rt = get_runtime()?;
     let target_sm = rt.gpu.ptx_target_sm();
-    let kernel_name = "tessera_flash_attention_ptr";
     let causal = is_causal.unwrap_or(false);
+    let want_tc = use_tensor_cores.unwrap_or(false) && target_sm >= 80 && head_dim <= 64;
 
     let config = FlashAttentionConfig {
         batch_size: batch_size as usize,
@@ -1079,21 +1086,54 @@ fn flash_attention_ptr(
         is_causal: causal,
     };
 
-    let key = KernelCacheKey::new(
-        "flash_attention",
-        "f32",
-        format!("causal_{}", causal),
-        target_sm,
-    );
+    let (kernel_name, key, grid, block, ptx_fn): (
+        &'static str,
+        KernelCacheKey,
+        (u32, u32, u32),
+        (u32, u32, u32),
+        Box<dyn FnOnce() -> String>,
+    ) = if want_tc {
+        let kname = "tessera_flash_attention_tc_ptr";
+        let key = KernelCacheKey::new(
+            "flash_attention_tc",
+            "f16",
+            format!("h{}_causal_{}", num_heads, causal),
+            target_sm,
+        );
+        (
+            kname,
+            key,
+            ((seq_len + 15) / 16, batch_size * num_heads, 1u32),
+            (32u32, 1u32, 1u32),
+            Box::new(move || {
+                PtxGenerator::new(target_sm).emit_flash_attention_tc(
+                    kname,
+                    &config,
+                    num_heads as usize,
+                )
+            }),
+        )
+    } else {
+        let kname = "tessera_flash_attention_ptr";
+        let key = KernelCacheKey::new(
+            "flash_attention",
+            "f32",
+            format!("causal_{}", causal),
+            target_sm,
+        );
+        (
+            kname,
+            key,
+            (seq_len, batch_size * num_heads, 1u32),
+            (64u32, 1u32, 1u32),
+            Box::new(move || PtxGenerator::new(target_sm).emit_flash_attention(kname, &config)),
+        )
+    };
+
     let kernel = rt
         .cache
-        .get_or_compile(&rt.gpu, key, kernel_name, || {
-            PtxGenerator::new(target_sm).emit_flash_attention(kernel_name, &config)
-        })
+        .get_or_compile(&rt.gpu, key, kernel_name, ptx_fn)
         .map_err(|e| PyRuntimeError::new_err(e))?;
-
-    let grid = (seq_len, batch_size * num_heads, 1u32);
-    let block = (64u32, 1u32, 1u32);
 
     let mut args: [*mut c_void; 6] = [
         &mut q_ptr as *mut _ as *mut c_void,
