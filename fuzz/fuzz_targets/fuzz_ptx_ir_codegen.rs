@@ -3,7 +3,7 @@ use libfuzzer_sys::fuzz_target;
 use tessera_backend_metal::MetalGenerator;
 use tessera_backend_ptx::PtxGenerator;
 use tessera_backend_spirv::SpirvGenerator;
-use tessera_ir::{Activation, DType, FlashAttentionConfig, GemmConfig};
+use tessera_ir::{Activation, DType, FlashAttentionConfig, GemmConfig, KernelModule};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 8 {
@@ -19,8 +19,9 @@ fuzz_target!(|data: &[u8]| {
         0 => DType::F16,
         1 => DType::BF16,
         2 => DType::F32,
-        3 => DType::F8E4M3,
-        _ => DType::I4,
+        3 if sm >= 89 => DType::F8E4M3,
+        4 if sm >= 80 => DType::I4,
+        _ => DType::F16,
     };
     let act = match data[2] % 5 {
         0 => Activation::None,
@@ -47,7 +48,7 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let ptx_gen = PtxGenerator::new(sm);
-    let _ = ptx_gen.emit_tensor_core_gemm("fuzz_tc", &cfg);
+    let _ = ptx_gen.try_compile(&KernelModule::with_gemm("fuzz_tc", cfg));
     let _ = ptx_gen.emit_gemv_decode("fuzz_gemv", &cfg);
     if sm >= 90 {
         let _ = ptx_gen.emit_hopper_wgmma_gemm("fuzz_wgmma", &cfg);
