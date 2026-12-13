@@ -20,6 +20,7 @@ use tessera_runtime::{GpuContext, GpuKernel, KernelCache, KernelCacheKey};
 struct PyRuntimeState {
     gpu: GpuContext,
     cache: KernelCache,
+    autotuner: Autotuner,
 }
 
 static RUNTIME_STATE: OnceLock<PyRuntimeState> = OnceLock::new();
@@ -36,6 +37,7 @@ fn get_runtime() -> PyResult<&'static PyRuntimeState> {
     let state = PyRuntimeState {
         gpu,
         cache: KernelCache::new(),
+        autotuner: Autotuner::new(),
     };
     let _ = RUNTIME_STATE.set(state);
     let state = RUNTIME_STATE
@@ -931,17 +933,35 @@ fn matmul_ptr(
             Box::new(move || PtxGenerator::new(target_sm).emit_gemv_decode(kname, &config)),
         )
     } else if want_tc && n % 8 == 0 && k % 8 == 0 && target_sm >= 80 {
-        let use_128 = m >= 2048 && n >= 2048;
-        let (bm, bn, threads, kname, tile_tag): (u32, u32, u32, &'static str, &'static str) =
-            if use_128 {
-                (128, 128, 256, "tessera_tc_mw128_gemm_ptr", "tc_mw_128x128")
+        let (use_128, use_bk32) = if std::env::var_os("TESSERA_AUTOTUNE").is_some() {
+            if let Ok(prof) = rt
+                .autotuner
+                .find_optimal_tc(&rt.gpu, m as usize, n as usize, k as usize)
+            {
+                (prof.config.block_m >= 128, prof.config.block_k >= 32)
             } else {
-                (64, 64, 128, "tessera_tc_mw_gemm_ptr", "tc_mw_64x64")
+                (m >= 2048 && n >= 2048, false)
+            }
+        } else {
+            (m >= 2048 && n >= 2048, false)
+        };
+        let (bm, bn, threads, kname, tile_tag): (u32, u32, u32, &'static str, &'static str) =
+            match (use_128, use_bk32) {
+                (true, true) => (
+                    128,
+                    128,
+                    256,
+                    "tessera_tc_mw128_bk32_gemm_ptr",
+                    "tc_mw_128x128x32",
+                ),
+                (false, true) => (64, 64, 128, "tessera_tc_mw_bk32_gemm_ptr", "tc_mw_64x64x32"),
+                (true, false) => (128, 128, 256, "tessera_tc_mw128_gemm_ptr", "tc_mw_128x128"),
+                (false, false) => (64, 64, 128, "tessera_tc_mw_gemm_ptr", "tc_mw_64x64"),
             };
         let config = GemmConfig {
             block_m: bm as usize,
             block_n: bn as usize,
-            block_k: 16,
+            block_k: if use_bk32 { 32 } else { 16 },
             warp_m: 32,
             warp_n: if use_128 { 64 } else { 32 },
             num_threads: threads as usize,
@@ -962,7 +982,12 @@ fn matmul_ptr(
             grid,
             block,
             Box::new(move || {
-                PtxGenerator::new(target_sm).emit_multiwarp_async_gemm(kname, &config)
+                let gen = PtxGenerator::new(target_sm);
+                if use_bk32 {
+                    gen.emit_multiwarp_async_gemm_bk32(kname, &config)
+                } else {
+                    gen.emit_multiwarp_async_gemm(kname, &config)
+                }
             }),
         )
     } else if want_tc && m % 16 == 0 && n % 16 == 0 && k % 16 == 0 {

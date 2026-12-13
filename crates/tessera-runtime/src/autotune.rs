@@ -49,23 +49,110 @@ impl Autotuner {
             }
         }
 
-        let candidates = vec![
-            GemmConfig {
-                block_m: 64,
-                block_n: 64,
-                block_k: 16,
-                warp_m: 32,
-                warp_n: 32,
-                num_threads: 128,
-                a_dtype: DType::F32,
-                b_dtype: DType::F32,
-                c_dtype: DType::F32,
-                acc_dtype: DType::F32,
-                use_swizzle: true,
-                use_tensor_cores: false,
-                activation: Activation::None,
-            },
-            GemmConfig {
+        let mut candidates = vec![GemmConfig {
+            block_m: 64,
+            block_n: 64,
+            block_k: 16,
+            warp_m: 32,
+            warp_n: 32,
+            num_threads: 128,
+            a_dtype: DType::F32,
+            b_dtype: DType::F32,
+            c_dtype: DType::F32,
+            acc_dtype: DType::F32,
+            use_swizzle: true,
+            use_tensor_cores: false,
+            activation: Activation::None,
+        }];
+        candidates.extend(Self::tc_candidates(gpu.ptx_target_sm()));
+
+        self.benchmark_candidates(gpu, m, n, k, key, candidates)
+    }
+
+    pub fn find_optimal_tc(
+        &self,
+        gpu: &GpuContext,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<TunedProfile, String> {
+        let key = (m, n, k);
+        {
+            let lock = self.cache.lock().unwrap();
+            if let Some(profile) = lock.get(&key) {
+                return Ok(profile.clone());
+            }
+        }
+        let candidates = Self::tc_candidates(gpu.ptx_target_sm());
+        self.benchmark_candidates(gpu, m, n, k, key, candidates)
+    }
+
+    fn tc_candidates(target_sm: u32) -> Vec<GemmConfig> {
+        if target_sm >= 80 {
+            vec![
+                GemmConfig {
+                    block_m: 64,
+                    block_n: 64,
+                    block_k: 16,
+                    warp_m: 32,
+                    warp_n: 32,
+                    num_threads: 128,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 128,
+                    block_n: 128,
+                    block_k: 16,
+                    warp_m: 32,
+                    warp_n: 64,
+                    num_threads: 256,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 64,
+                    block_n: 64,
+                    block_k: 32,
+                    warp_m: 32,
+                    warp_n: 32,
+                    num_threads: 128,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 128,
+                    block_n: 128,
+                    block_k: 32,
+                    warp_m: 32,
+                    warp_n: 64,
+                    num_threads: 256,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+            ]
+        } else {
+            vec![GemmConfig {
                 block_m: 16,
                 block_n: 16,
                 block_k: 16,
@@ -79,20 +166,39 @@ impl Autotuner {
                 use_swizzle: false,
                 use_tensor_cores: true,
                 activation: Activation::None,
-            },
-        ];
+            }]
+        }
+    }
 
+    fn benchmark_candidates(
+        &self,
+        gpu: &GpuContext,
+        m: usize,
+        n: usize,
+        k: usize,
+        key: (usize, usize, usize),
+        candidates: Vec<GemmConfig>,
+    ) -> Result<TunedProfile, String> {
         let mut best_profile = None;
         let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
 
         for (idx, cfg) in candidates.into_iter().enumerate() {
-            // The WMMA candidate has no edge handling: it needs 16-aligned shapes.
-            if cfg.use_tensor_cores && (m % 16 != 0 || n % 16 != 0 || k % 16 != 0) {
+            if cfg.use_tensor_cores
+                && cfg.block_m == 16
+                && (m % 16 != 0 || n % 16 != 0 || k % 16 != 0)
+            {
+                continue;
+            }
+            if cfg.use_tensor_cores && cfg.block_k >= 32 && k % 32 != 0 {
                 continue;
             }
             let kernel_name = format!("autotune_candidate_{}_{}x{}", idx, m, n);
             let ptx = if cfg.use_tensor_cores {
-                ptx_gen.emit_tensor_core_gemm(&kernel_name, &cfg)
+                if cfg.block_k >= 32 && gpu.ptx_target_sm() >= 80 {
+                    ptx_gen.emit_multiwarp_async_gemm_bk32(&kernel_name, &cfg)
+                } else {
+                    ptx_gen.emit_tensor_core_gemm(&kernel_name, &cfg)
+                }
             } else {
                 ptx_gen.emit_tiled_gemm(&kernel_name, &cfg)
             };
