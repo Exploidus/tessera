@@ -19,8 +19,8 @@ fuzz_target!(|data: &[u8]| {
         0 => DType::F16,
         1 => DType::BF16,
         2 => DType::F32,
-        3 => DType::FP8E4M3,
-        _ => DType::INT4,
+        3 => DType::F8E4M3,
+        _ => DType::I4,
     };
     let act = match data[2] % 5 {
         0 => Activation::None,
@@ -65,6 +65,6 @@ fuzz_target!(|data: &[u8]| {
         let _ = ptx_gen.emit_flash_attention_tc("fuzz_fa_tc", &fa_cfg, fa_cfg.num_heads);
     }
 
-    let _ = SpirvGenerator::new().emit_gemm("fuzz_spv", &cfg);
+    let _ = SpirvGenerator::new().emit_vulkan_compute_shader("fuzz_spv", &cfg);
     let _ = MetalGenerator::new().emit_metal_gemm("fuzz_mtl", &cfg);
 });
