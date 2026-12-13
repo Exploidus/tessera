@@ -69,7 +69,16 @@ fn test_vulkan_spirv_gemm_on_gpu() {
 
     let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
     let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
-    let instance = unsafe { entry.create_instance(&inst_info, None) }.expect("vkCreateInstance");
+    let instance = match unsafe { entry.create_instance(&inst_info, None) } {
+        Ok(inst) => inst,
+        Err(err) => {
+            if std::env::var("TESSERA_REQUIRE_GPU").as_deref() == Ok("1") {
+                panic!("vkCreateInstance failed: {err}");
+            }
+            eprintln!("skipping Vulkan GPU test (no driver/ICD): {err}");
+            return;
+        }
+    };
 
     let pdevs =
         unsafe { instance.enumerate_physical_devices() }.expect("enumerate_physical_devices");
