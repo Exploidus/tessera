@@ -395,8 +395,18 @@ impl GgufFile {
         if !(2..=3).contains(&version) {
             return Err(format!("unsupported GGUF version: {version}"));
         }
-        let tensor_count = cur.read_u64()? as usize;
-        let kv_count = cur.read_u64()? as usize;
+        let tensor_count_u64 = cur.read_u64()?;
+        let kv_count_u64 = cur.read_u64()?;
+        let remaining = raw.len().saturating_sub(cur.pos);
+        // Each KV entry takes at least 12 bytes (8-byte str len + 4-byte vtype); each tensor takes >= 24 bytes.
+        let kv_count = usize::try_from(kv_count_u64)
+            .ok()
+            .filter(|&n| n <= remaining / 12)
+            .ok_or_else(|| format!("invalid GGUF kv_count: {kv_count_u64}"))?;
+        let tensor_count = usize::try_from(tensor_count_u64)
+            .ok()
+            .filter(|&n| n <= remaining / 24)
+            .ok_or_else(|| format!("invalid GGUF tensor_count: {tensor_count_u64}"))?;
 
         let mut vocab_tokens = Vec::new();
         let mut alignment = 32usize;
@@ -405,7 +415,12 @@ impl GgufFile {
             let vtype = cur.read_u32()?;
             if key == "tokenizer.ggml.tokens" && vtype == 9 {
                 let elem_type = cur.read_u32()?;
-                let len = cur.read_u64()? as usize;
+                let len_u64 = cur.read_u64()?;
+                let rem_arr = raw.len().saturating_sub(cur.pos);
+                let len = usize::try_from(len_u64)
+                    .ok()
+                    .filter(|&n| n <= rem_arr)
+                    .ok_or_else(|| format!("invalid GGUF array len: {len_u64}"))?;
                 if elem_type == 8 {
                     for _ in 0..len {
                         vocab_tokens.push(cur.read_gguf_str()?);
@@ -422,10 +437,14 @@ impl GgufFile {
             }
         }
 
-        let mut tensors = HashMap::with_capacity(tensor_count);
+        let mut tensors = HashMap::with_capacity(tensor_count.min(4096));
         for _ in 0..tensor_count {
             let name = cur.read_gguf_str()?;
             let n_dims = cur.read_u32()? as usize;
+            let rem_dims = raw.len().saturating_sub(cur.pos);
+            if n_dims > 16 || n_dims.saturating_mul(8) > rem_dims {
+                return Err(format!("invalid GGUF n_dims: {n_dims}"));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
                 dims.push(cur.read_u64()?);
