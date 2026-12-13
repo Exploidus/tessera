@@ -53,7 +53,7 @@ impl SpirvGenerator {
         code.push_str("    float b[];\n");
         code.push_str("};\n\n");
 
-        code.push_str("layout(std430, set = 0, binding = 2) writeonly buffer BufferC {\n");
+        code.push_str("layout(std430, set = 0, binding = 2) buffer BufferC {\n");
         code.push_str("    float c[];\n");
         code.push_str("};\n\n");
 
@@ -135,9 +135,7 @@ impl SpirvGenerator {
         code.push_str(
             "layout(std430, set = 0, binding = 1) readonly buffer BufferB { float16_t b[]; };\n",
         );
-        code.push_str(
-            "layout(std430, set = 0, binding = 2) writeonly buffer BufferC { float c[]; };\n",
-        );
+        code.push_str("layout(std430, set = 0, binding = 2) buffer BufferC { float c[]; };\n");
         code.push_str(
             "layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n",
         );
@@ -199,9 +197,7 @@ impl SpirvGenerator {
         code.push_str(
             "layout(std430, set = 0, binding = 1) readonly buffer BufferB { uint b_packed[]; };\n",
         );
-        code.push_str(
-            "layout(std430, set = 0, binding = 2) writeonly buffer BufferC { float c[]; };\n",
-        );
+        code.push_str("layout(std430, set = 0, binding = 2) buffer BufferC { float c[]; };\n");
         code.push_str(
             "layout(push_constant) uniform Dimensions { uint m; uint n; uint k; } dims;\n\n",
         );
@@ -266,7 +262,7 @@ impl SpirvGenerator {
             "layout(std430, set = 0, binding = 2) readonly buffer BufferV { float v[]; };\n",
         );
         code.push_str(
-            "layout(std430, set = 0, binding = 3) writeonly buffer BufferO { float out_buf[]; };\n",
+            "layout(std430, set = 0, binding = 3) buffer BufferO { float out_buf[]; };\n",
         );
         code.push_str(
             "layout(push_constant) uniform AttnDims { uint seq_len; uint head_dim; } dims;\n",

@@ -30,3 +30,7 @@ path = "src/bin/eval_suite.rs"
 [[bin]]
 name = "wmma_bench"
 path = "src/bin/wmma_bench.rs"
+
+[dev-dependencies]
+ash = "0.38"
+naga = { version = "31", features = ["glsl-in", "spv-out"] }

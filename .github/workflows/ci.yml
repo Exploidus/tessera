@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_self_hosted_gpu:
+        description: 'Run hardware GPU suite on self-hosted runner (RTX 3060/4060)'
+        required: false
+        default: false
+        type: boolean
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,8 +22,9 @@ jobs:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-14]
     steps:
       - uses: actions/checkout@v4
 
@@ -36,8 +44,32 @@ jobs:
       - name: Clippy checks
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check Python bridge syntax
+        run: python -m py_compile python/tessera_torch.py
+
       - name: Run workspace tests
         run: cargo test --workspace --verbose
 
       - name: Build release binaries
         run: cargo build --workspace --release
+
+  gpu-hardware:
+    name: Self-Hosted GPU Hardware Suite (CUDA + Vulkan)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_self_hosted_gpu == true
+    runs-on: [self-hosted, gpu]
+    env:
+      TESSERA_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run CUDA & Vulkan GPU tests
+        run: cargo test --workspace --release -- --nocapture
+
+      - name: Run WMMA & 3-Stage cp.async benchmark
+        run: cargo run --bin wmma_bench --release
+
+      - name: Run Unified Eval Suite
+        run: cargo run --bin eval_suite --release
+
+      - name: Run Llama-1B-scale Decode Benchmark
+        run: cargo run --bin llm_bench --release

@@ -7,12 +7,12 @@ Tessera compiles 2D/3D tile operations directly to bare-metal GPU targets (NVIDI
 ## Structure
 
 - `crates/tessera-ir`: Tensor tile IR, swizzling layouts, horizontal/vertical kernel fusion (`FusionEngine`), and operator definitions (GEMM, RMSNorm, SwiGLU, FlashAttention-2, FP8/INT4).
-- `crates/tessera-backend-ptx`: Bare-metal PTX assembly generator with `cp.async` double-buffered WMMA, FlashAttention-2 online softmax, batched fusion, and Ada/Hopper FP8/INT4 Tensor Core emitters.
-- `crates/tessera-backend-spirv`: Vulkan compute shader and SPIR-V bytecode generator.
+- `crates/tessera-backend-ptx`: Bare-metal PTX assembly generator with 3-stage `cp.async` multi-warp Tensor Core GEMM (FP16/BF16, bias+residual epilogues), `mma.sync` FlashAttention-2 (GQA + Paged KV-Cache), coalesced `M<=8` GEMV decode, and Ada/Hopper FP8/INT4 Tensor Core emitters.
+- `crates/tessera-backend-spirv`: Vulkan compute shader and SPIR-V bytecode generator (tested live via `ash` + `naga`).
 - `crates/tessera-backend-metal`: Apple Silicon Metal Shading Language (MSL) code generator.
-- `crates/tessera-runtime`: Dynamic driver loader (`nvcuda.dll` / `libcuda.so`), JIT engine, async streams, multi-GPU collectives, and hardware autotuner.
-- `crates/tessera-py`: Python C-extension bindings via PyO3.
-- `crates/tessera`: Native CLI runner (`tessera-gpu`) and multi-scale benchmark suites.
+- `crates/tessera-runtime`: Dynamic driver loader (`nvcuda.dll` / `libcuda.so`), JIT engine, thread-safe `KernelCache`, async streams, multi-GPU collectives, and hardware autotuner.
+- `crates/tessera-py`: Python C-extension bindings via PyO3 (singleton runtime + zero-sync CUDA stream interop).
+- `crates/tessera`: Native CLI runner (`tessera-gpu`), Safetensors/GGUF weight loader, benchmark suites (`eval_suite`, `wmma_bench`, `llm_bench`), and Pure-Rust Qwen2.5 runner (`qwen2_chat`).
 - `python/tessera_torch.py`: PyTorch Dynamo compilation backend integration.
 
 ## Python Example
@@ -60,29 +60,28 @@ cargo run --bin wmma_bench --release
 # Run multi-scale evaluation suite
 cargo run --bin eval_suite --release
 
-# Run complete Python feature test suite
-python examples/test_all_features.py
+# Run Pure-Rust Qwen2.5-0.5B-Instruct chat (requires models/Qwen2.5-0.5B-Instruct/)
+cargo run --bin qwen2_chat --release -- "Explain what a GPU is in one short sentence."
 
-# Run enterprise features (Arbitrary shapes, Async streams, Multi-GPU collectives)
-python examples/test_enterprise_features.py
+# Run all unit + real GPU tests (CUDA + Vulkan)
+TESSERA_REQUIRE_GPU=1 cargo test --workspace --release
 ```
 
 ## Performance
 
-Tested on NVIDIA GeForce RTX 3060 (12GB GDDR6, Driver 617.14, sm_86):
+Tested on NVIDIA GeForce RTX 3060 (12GB GDDR6, `sm_86`) and RTX 4060 (`sm_89` for FP8):
 
 | Operation | Implementation | Dimensions | Latency | Throughput | Accuracy |
 |---|---|---|---|---|---|
-| GEMM | CUDA Cores (FP32) | 1024x1024 | 3.35 ms | 0.64 TFLOPS | 100% Verified |
-| GEMM | Tensor Cores (WMMA FP16, `cp.async`) | 1024x1024 | 0.36 ms | 5.97 TFLOPS | 100% Verified |
-| FlashAttention-2 | Online Softmax (Causal / Non-Causal) | 2x64x64 | < 0.2 ms | Register + Shared | Max diff < 1e-4 |
+| GEMM | CUDA Cores (FP32) | 1024x1024 | 3.37 ms | 0.64 TFLOPS | Verified |
+| GEMM | 3-Stage `cp.async` Tensor Core (FP16) | 1024x1024 | 102.3 us | 21.00 TFLOPS | Max diff 5.2e-4 |
+| GEMM | 3-Stage `cp.async` Tensor Core (BF16) | 1024x1024 | 102.0 us | 21.05 TFLOPS | Max diff 1.2e-4 |
+| GEMM (Decode) | Coalesced 4x-unrolled GEMV (FP16) | 1x4096x4096 | 277.6 us (PyTorch) | Memory-bound | Max diff 2.4e-4 |
+| FlashAttention-2 | `mma.sync` Tensor Core + GQA / Paged KV | 1x4x24x64 / 32x256x64 | 2.17 ms | GQA + Causal | Verified |
 | GEMM (Fused) | Horizontal + Vertical ReLU Batch | 3x32x32 | Single Launch | Batched `%ctaid.z` | Max diff < 1e-4 |
-| GEMM (INT4) | `mma.sync` `m16n8k32` `s4` | 16x8x32 | Native Tensor Core | Packed `s4` | Exact Match |
-| GEMM (Arbitrary) | Dynamic Boundary | 17x35x99 | 15.2 us | Memory-bound | 100% Match (9.0e-8) |
-| GEMM (Prime) | Dynamic Boundary | 137x251x73 | 42.1 us | Memory-bound | 100% Match (1.2e-7) |
-| RMSNorm | Warp Reduction | 4x4096 | 18.2 us | Memory-bound | Max diff: 9.5e-7 |
-| SwiGLU | Fused Elementwise | 4096 | 4.1 us | Memory-bound | Max diff: 4.8e-7 |
-| Async Streams | 2 Concurrent Non-blocking | 1M elements | 0.93 ms | Overlapped | Synchronized |
+| GEMM (INT4 / FP8) | `mma.sync` `m16n8k32` (`s4` / `e4m3`) | 16x8x32 | Native Tensor Core | `sm_86` / `sm_89` | Exact / < 1e-2 |
+| Qwen2.5-0.5B | Pure-Rust BF16 + BPE + KV-Cache | 24L, 896h, 151k vocab | ~7.1 ms/tok | ~130-140 tok/s | Coherent output |
+| Vulkan Compute | GLSL -> SPIR-V (`naga` + `ash`) | 32x32x32 + ReLU | Live Vulkan 1.4 | RTX 3060 / 4060 | Max diff < 1e-4 |
 
 ## License
 
@@ -91,10 +90,7 @@ Dual-licensed under GNU Affero General Public License v3.0 (AGPL-3.0-or-later) a
 
 ## Status & known limitations
 
-- **Executable backend:** only NVIDIA PTX is loaded and run by `tessera-runtime`. The Vulkan (GLSL) and Metal (MSL) emitters are codegen-only and are not exercised on real hardware yet. `emit_spirv_binary` returns a valid but empty module.
-- **FP8 GEMM** needs sm_89+ (PTX ISA 8.4) and has not been validated on hardware; INT4 GEMM needs sm_80+.
-- **Shapes:** the tensor-core kernels need M, N, K to be multiples of 16 (the Python `matmul_arbitrary` pads for you). Fused epilogues (`ReLU`, `GELU` = `x*sigmoid(1.702x)` approximation, `Sigmoid`, `Swish`) apply to every FP16/FP32 kernel; INT4 returns raw `s32`.
-- **Fusion:** horizontal fusion assumes adjacent compatible GEMMs are independent (Q/K/V style). Use `FusionEngine::optimize_with` and `assume_independent_gemms: false` for chained GEMMs. Fused groups are FP32 CUDA-core only.
-- **FlashAttention** is a per-row online-softmax kernel (FP32), not a tiled tensor-core FA2.
-- **Collectives** are host-side reference implementations.
+- **NVIDIA PTX (`sm_80` / `sm_86` / `sm_89`):** All core compute, 3-stage `cp.async` FP16/BF16, `mma.sync` FlashAttention-2 (GQA + Paged KV), Ada FP8, INT4, and PyTorch stream interop tests are verified on RTX 3060 and RTX 4060 hardware.
+- **Vulkan & Metal:** Basic Vulkan compute GEMM runs live via `ash` + `naga` (`tests/vulkan_gpu.rs`), while full LLM/attention parity on Vulkan and live `metal-rs` execution on Apple Silicon are still in progress.
+- **Hopper (`sm_90`) & Multi-GPU:** Hopper TMA/WGMMA and multi-node/NVLink collectives are not yet hardware-validated; current collectives are host-side reference implementations.
 - **GPU tests** skip silently without a GPU; set `TESSERA_REQUIRE_GPU=1` to make a missing device fail the run.

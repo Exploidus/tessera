@@ -113,9 +113,22 @@ impl PtxGenerator {
         match config.a_dtype {
             DType::F8E4M3 | DType::F8E5M2 => self.emit_fp8_tensor_core_gemm(kernel_name, config),
             DType::I4 => self.emit_int4_tensor_core_gemm(kernel_name, config),
+            DType::BF16 => {
+                assert!(
+                    self.target_sm >= 80,
+                    "BF16 tensor-core GEMM needs sm_80+ (Ampere+), got sm_{}",
+                    self.target_sm
+                );
+                self.emit_multiwarp_async_gemm(kernel_name, config)
+            }
             _ => {
-                if config.a_dtype == DType::BF16 || config.b_dtype == DType::BF16 {
-                    panic!("BF16 tensor-core GEMM is not implemented (kernels are FP16-only)");
+                if config.b_dtype == DType::BF16 {
+                    assert!(
+                        self.target_sm >= 80,
+                        "BF16 tensor-core GEMM needs sm_80+ (Ampere+), got sm_{}",
+                        self.target_sm
+                    );
+                    return self.emit_multiwarp_async_gemm(kernel_name, config);
                 }
                 if self.target_sm >= 80 {
                     return self.emit_async_tensor_core_gemm(kernel_name, config);
@@ -447,9 +460,23 @@ impl PtxGenerator {
         ptx
     }
 
-    /// Multi-warp (`64x64` 4-warp / `128x128` 8-warp) cp.async + XOR-swizzled SMEM + ldmatrix + mma.m16n8k16 kernel.
+    /// Multi-warp (`64x64` 4-warp / `128x128` 8-warp) 3-stage cp.async + XOR-swizzled SMEM + ldmatrix + mma.m16n8k16 kernel.
+    /// Supports both `DType::F16` and `DType::BF16` inputs with `f32` accumulation.
     pub fn emit_multiwarp_async_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        self.emit_multiwarp_async_gemm_epilogue(kernel_name, config, false, false)
+    }
+
+    /// Multi-warp 3-stage cp.async Tensor Core GEMM with optional fused bias (`[N]`) and residual (`[M, N]`) epilogue.
+    pub fn emit_multiwarp_async_gemm_epilogue(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+        has_bias: bool,
+        has_residual: bool,
+    ) -> String {
         let is_128 = config.block_m >= 128 && config.block_n >= 128;
+        let is_bf16 = config.a_dtype == DType::BF16 || config.b_dtype == DType::BF16;
+        let mma_ty = if is_bf16 { "bf16" } else { "f16" };
         let bm: u32 = if is_128 { 128 } else { 64 };
         let bn: u32 = if is_128 { 128 } else { 64 };
         let num_threads: u32 = if is_128 { 256 } else { 128 };
@@ -457,10 +484,11 @@ impl PtxGenerator {
         let warp_n_tiles: u32 = if is_128 { 4 } else { 2 }; // 64 or 32 cols per warp
         let n_halves: u32 = warp_n_tiles * 2; // m16n8k16 uses N=8 halves
 
+        let stages: u32 = 3;
         let a_stage_bytes = bm * 32;
         let b_stage_bytes = bn * 32;
         let stage_bytes = a_stage_bytes + b_stage_bytes;
-        let total_smem = stage_bytes * 2;
+        let total_smem = stage_bytes * stages;
 
         let mut ptx = String::with_capacity(16384);
         ptx.push_str(".version 8.0\n");
@@ -473,7 +501,19 @@ impl PtxGenerator {
         ptx.push_str("    .param .u64 param_c,\n");
         ptx.push_str("    .param .u32 param_m,\n");
         ptx.push_str("    .param .u32 param_n,\n");
-        ptx.push_str("    .param .u32 param_k\n");
+        if has_bias || has_residual {
+            ptx.push_str("    .param .u32 param_k,\n");
+            if has_bias && has_residual {
+                ptx.push_str("    .param .u64 param_bias,\n");
+                ptx.push_str("    .param .u64 param_residual\n");
+            } else if has_bias {
+                ptx.push_str("    .param .u64 param_bias\n");
+            } else {
+                ptx.push_str("    .param .u64 param_residual\n");
+            }
+        } else {
+            ptx.push_str("    .param .u32 param_k\n");
+        }
         ptx.push_str(")\n");
         ptx.push_str(&format!(".maxntid {}, 1, 1\n", num_threads));
         ptx.push_str("{\n");
@@ -487,7 +527,10 @@ impl PtxGenerator {
         ptx.push_str("    .reg .b32 %b<16>;\n");
         ptx.push_str(&format!("    .reg .f32 %c<{}>;\n", num_acc));
         ptx.push_str("    .reg .f32 %act_t;\n");
-        ptx.push_str("    .reg .pred %p<12>;\n");
+        if has_bias || has_residual {
+            ptx.push_str("    .reg .f32 %ep<6>;\n");
+        }
+        ptx.push_str("    .reg .pred %p<14>;\n");
         ptx.push_str("    .reg .b32 %r<64>;\n");
         ptx.push_str("    .reg .b64 %rd<32>;\n\n");
 
@@ -496,7 +539,14 @@ impl PtxGenerator {
         ptx.push_str("    ld.param.u64 %rd3, [param_c];\n");
         ptx.push_str("    ld.param.u32 %r1,  [param_m];\n");
         ptx.push_str("    ld.param.u32 %r2,  [param_n];\n");
-        ptx.push_str("    ld.param.u32 %r3,  [param_k];\n\n");
+        ptx.push_str("    ld.param.u32 %r3,  [param_k];\n");
+        if has_bias {
+            ptx.push_str("    ld.param.u64 %rd22, [param_bias];\n");
+        }
+        if has_residual {
+            ptx.push_str("    ld.param.u64 %rd23, [param_residual];\n");
+        }
+        ptx.push('\n');
 
         for i in 0..num_acc {
             ptx.push_str(&format!("    mov.f32 %c{}, 0f00000000;\n", i));
@@ -521,29 +571,15 @@ impl PtxGenerator {
 
         ptx.push_str("    mov.u32 %r16, smem;\n\n");
 
+        // 3-stage circular cp.async pipeline
         ptx.push_str("    mov.u32 %r8, 0;\n");
         ptx.push_str("    setp.ge.u32 %p1, %r8, %r3;\n");
         ptx.push_str("    @%p1 bra $mw_done;\n\n");
 
-        ptx.push_str("    mov.u32 %r17, 0;\n");
-        Self::emit_mw_cp_async_stage(
-            &mut ptx,
-            "%r8",
-            "%r17",
-            bm,
-            bn,
-            num_threads,
-            a_stage_bytes,
-            stage_bytes,
-        );
-        ptx.push_str("    cp.async.commit_group;\n\n");
-
-        ptx.push_str("$mw_loop:\n");
-        ptx.push_str("    add.u32 %r18, %r8, 16;\n");
-        ptx.push_str("    setp.lt.u32 %p2, %r18, %r3;\n");
-        ptx.push_str("    @!%p2 bra $mw_last_wait;\n\n");
-
-        ptx.push_str("    xor.b32 %r19, %r17, 1;\n");
+        // Prologue stage 0 (k = 0)
+        ptx.push_str("    mov.u32 %r17, 0;\n"); // stage_r = 0
+        ptx.push_str("    mov.u32 %r19, 0;\n"); // stage_w = 0
+        ptx.push_str("    mov.u32 %r18, 0;\n"); // k_pref = 0
         Self::emit_mw_cp_async_stage(
             &mut ptx,
             "%r18",
@@ -555,7 +591,46 @@ impl PtxGenerator {
             stage_bytes,
         );
         ptx.push_str("    cp.async.commit_group;\n");
-        ptx.push_str("    cp.async.wait_group 1;\n");
+        ptx.push_str("    add.u32 %r18, %r18, 16;\n");
+        ptx.push_str("    mov.u32 %r19, 1;\n");
+
+        // Prologue stage 1 (k = 16, if 16 < K)
+        ptx.push_str("    setp.lt.u32 %p2, %r18, %r3;\n");
+        ptx.push_str("    @!%p2 bra $mw_loop;\n");
+        Self::emit_mw_cp_async_stage(
+            &mut ptx,
+            "%r18",
+            "%r19",
+            bm,
+            bn,
+            num_threads,
+            a_stage_bytes,
+            stage_bytes,
+        );
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    add.u32 %r18, %r18, 16;\n");
+        ptx.push_str("    mov.u32 %r19, 2;\n\n");
+
+        ptx.push_str("$mw_loop:\n");
+        ptx.push_str("    setp.lt.u32 %p2, %r18, %r3;\n");
+        ptx.push_str("    @!%p2 bra $mw_last_wait;\n\n");
+
+        Self::emit_mw_cp_async_stage(
+            &mut ptx,
+            "%r18",
+            "%r19",
+            bm,
+            bn,
+            num_threads,
+            a_stage_bytes,
+            stage_bytes,
+        );
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    cp.async.wait_group 2;\n");
+        ptx.push_str("    add.u32 %r18, %r18, 16;\n");
+        ptx.push_str("    add.u32 %r19, %r19, 1;\n");
+        ptx.push_str("    setp.eq.u32 %p11, %r19, 3;\n");
+        ptx.push_str("    @%p11 mov.u32 %r19, 0;\n");
         ptx.push_str("    bra $mw_compute;\n\n");
 
         ptx.push_str("$mw_last_wait:\n");
@@ -609,7 +684,8 @@ impl PtxGenerator {
                 let b_off = nh * 2;
                 let c_off = (wm * n_halves + nh) * 4;
                 ptx.push_str(&format!(
-                    "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%c{}, %c{}, %c{}, %c{}}}, {{%a{}, %a{}, %a{}, %a{}}}, {{%b{}, %b{}}}, {{%c{}, %c{}, %c{}, %c{}}};\n",
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.{}.{}.f32 {{%c{}, %c{}, %c{}, %c{}}}, {{%a{}, %a{}, %a{}, %a{}}}, {{%b{}, %b{}}}, {{%c{}, %c{}, %c{}, %c{}}};\n",
+                    mma_ty, mma_ty,
                     c_off, c_off + 1, c_off + 2, c_off + 3,
                     a_off, a_off + 1, a_off + 2, a_off + 3,
                     b_off, b_off + 1,
@@ -621,14 +697,18 @@ impl PtxGenerator {
         // every warp must finish reading this stage before the next iteration's
         // cp.async overwrites it (write-after-read hazard)
         ptx.push_str("    bar.sync 0;\n");
-        ptx.push_str("    mov.u32 %r8, %r18;\n");
-        ptx.push_str("    xor.b32 %r17, %r17, 1;\n");
+        ptx.push_str("    add.u32 %r8, %r8, 16;\n");
+        ptx.push_str("    add.u32 %r17, %r17, 1;\n");
+        ptx.push_str("    setp.eq.u32 %p12, %r17, 3;\n");
+        ptx.push_str("    @%p12 mov.u32 %r17, 0;\n");
         ptx.push_str("    setp.lt.u32 %p3, %r8, %r3;\n");
         ptx.push_str("    @%p3 bra $mw_loop;\n\n");
 
         ptx.push_str("$mw_done:\n");
-        let acc_regs: Vec<String> = (0..num_acc).map(|i| format!("%c{i}")).collect();
-        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
+        if !has_bias && !has_residual {
+            let acc_regs: Vec<String> = (0..num_acc).map(|i| format!("%c{i}")).collect();
+            Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
+        }
 
         ptx.push_str("    shr.u32 %r30, %r12, 2;\n");
         ptx.push_str("    and.b32 %r31, %r12, 3;\n");
@@ -647,19 +727,52 @@ impl PtxGenerator {
                 ptx.push_str("    setp.lt.u32 %p4, %r34, %r2;\n");
                 ptx.push_str("    setp.lt.u32 %p5, %r32, %r1;\n");
                 ptx.push_str("    and.pred %p5, %p5, %p4;\n");
+                ptx.push_str("    setp.lt.u32 %p6, %r33, %r1;\n");
+                ptx.push_str("    and.pred %p6, %p6, %p4;\n");
+
                 ptx.push_str("    mad.lo.u32 %r35, %r32, %r2, %r34;\n");
                 ptx.push_str("    mul.wide.u32 %rd18, %r35, 4;\n");
+                ptx.push_str("    mad.lo.u32 %r36, %r33, %r2, %r34;\n");
+                ptx.push_str("    mul.wide.u32 %rd19, %r36, 4;\n");
+
+                if has_bias {
+                    ptx.push_str("    mul.wide.u32 %rd24, %r34, 4;\n");
+                    ptx.push_str("    add.u64 %rd24, %rd22, %rd24;\n");
+                    ptx.push_str("    mov.f32 %ep0, 0f00000000;\n");
+                    ptx.push_str("    mov.f32 %ep1, 0f00000000;\n");
+                    ptx.push_str("    @%p4 ld.global.v2.f32 {%ep0, %ep1}, [%rd24];\n");
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep0;\n", c_off));
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep1;\n", c_off + 1));
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep0;\n", c_off + 2));
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep1;\n", c_off + 3));
+                }
+                if has_residual {
+                    ptx.push_str("    add.u64 %rd25, %rd23, %rd18;\n");
+                    ptx.push_str("    mov.f32 %ep2, 0f00000000;\n");
+                    ptx.push_str("    mov.f32 %ep3, 0f00000000;\n");
+                    ptx.push_str("    @%p5 ld.global.v2.f32 {%ep2, %ep3}, [%rd25];\n");
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep2;\n", c_off));
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep3;\n", c_off + 1));
+
+                    ptx.push_str("    add.u64 %rd26, %rd23, %rd19;\n");
+                    ptx.push_str("    mov.f32 %ep4, 0f00000000;\n");
+                    ptx.push_str("    mov.f32 %ep5, 0f00000000;\n");
+                    ptx.push_str("    @%p6 ld.global.v2.f32 {%ep4, %ep5}, [%rd26];\n");
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep4;\n", c_off + 2));
+                    ptx.push_str(&format!("    add.f32 %c{0}, %c{0}, %ep5;\n", c_off + 3));
+                }
+                if has_bias || has_residual {
+                    let tile_regs: Vec<String> =
+                        (0..4).map(|i| format!("%c{}", c_off + i)).collect();
+                    Self::emit_activation(&mut ptx, &tile_regs, "%act_t", config.activation);
+                }
+
                 ptx.push_str("    add.u64 %rd18, %rd3, %rd18;\n");
                 ptx.push_str(&format!(
                     "    @%p5 st.global.v2.f32 [%rd18], {{%c{}, %c{}}};\n",
                     c_off,
                     c_off + 1
                 ));
-
-                ptx.push_str("    setp.lt.u32 %p6, %r33, %r1;\n");
-                ptx.push_str("    and.pred %p6, %p6, %p4;\n");
-                ptx.push_str("    mad.lo.u32 %r36, %r33, %r2, %r34;\n");
-                ptx.push_str("    mul.wide.u32 %rd19, %r36, 4;\n");
                 ptx.push_str("    add.u64 %rd19, %rd3, %rd19;\n");
                 ptx.push_str(&format!(
                     "    @%p6 st.global.v2.f32 [%rd19], {{%c{}, %c{}}};\n",
@@ -794,8 +907,8 @@ impl PtxGenerator {
         ptx.push_str("    .reg .f32 %act_t;\n");
         ptx.push_str("    .reg .pred %p<8>;\n");
         ptx.push_str("    .reg .b32 %r<16>;\n");
-        ptx.push_str("    .reg .b64 %rd<16>;\n");
-        ptx.push_str("    .reg .f32 %f<8>;\n\n");
+        ptx.push_str("    .reg .b64 %rd<20>;\n");
+        ptx.push_str("    .reg .f32 %f<16>;\n\n");
 
         ptx.push_str("    ld.param.u64 %rd1, [param_a];\n");
         ptx.push_str("    ld.param.u64 %rd2, [param_b];\n");
@@ -1055,8 +1168,8 @@ impl PtxGenerator {
             ptx.push_str("    .reg .b16 %h<4>;\n");
         }
         ptx.push_str("    .reg .b32 %r<16>;\n");
-        ptx.push_str("    .reg .b64 %rd<16>;\n");
-        ptx.push_str("    .reg .f32 %f<8>;\n\n");
+        ptx.push_str("    .reg .b64 %rd<20>;\n");
+        ptx.push_str("    .reg .f32 %f<16>;\n\n");
 
         ptx.push_str("    ld.param.u64 %rd1, [param_a];\n");
         ptx.push_str("    ld.param.u64 %rd2, [param_b];\n");
@@ -1085,8 +1198,64 @@ impl PtxGenerator {
         ptx.push_str(&format!("    mul.wide.u32 %rd6, %r2, {};\n", elem_bytes));
 
         ptx.push_str("    mov.f32 %f0, 0f00000000;\n");
+        ptx.push_str("    mov.f32 %f10, 0f00000000;\n");
+        ptx.push_str("    mov.f32 %f11, 0f00000000;\n");
+        ptx.push_str("    mov.f32 %f12, 0f00000000;\n");
         ptx.push_str("    mov.u32 %r8, 0;\n");
-        ptx.push_str("$gemv_loop:\n");
+        ptx.push_str("    add.u64 %rd8, %rd6, %rd6;\n"); // 2 * step_b
+        ptx.push_str("    add.u64 %rd9, %rd8, %rd6;\n"); // 3 * step_b
+        ptx.push_str("    shl.b64 %rd10, %rd6, 2;\n"); // 4 * step_b
+
+        // 4x K-unrolled loop with independent accumulators for ILP
+        ptx.push_str("$gemv_loop4:\n");
+        ptx.push_str("    add.u32 %r10, %r8, 4;\n");
+        ptx.push_str("    setp.gt.u32 %p3, %r10, %r3;\n");
+        ptx.push_str("    @%p3 bra $gemv_tail;\n");
+
+        if is_f16 {
+            ptx.push_str("    ld.global.u16 %h0, [%rd4];\n");
+            ptx.push_str("    ld.global.u16 %h1, [%rd4+2];\n");
+            ptx.push_str("    ld.global.u16 %h2, [%rd4+4];\n");
+            ptx.push_str("    ld.global.u16 %h3, [%rd4+6];\n");
+            ptx.push_str("    cvt.f32.f16 %f1, %h0;\n");
+            ptx.push_str("    cvt.f32.f16 %f2, %h1;\n");
+            ptx.push_str("    cvt.f32.f16 %f3, %h2;\n");
+            ptx.push_str("    cvt.f32.f16 %f4, %h3;\n");
+
+            ptx.push_str("    ld.global.u16 %h0, [%rd5];\n");
+            ptx.push_str("    add.u64 %rd11, %rd5, %rd6;\n");
+            ptx.push_str("    ld.global.u16 %h1, [%rd11];\n");
+            ptx.push_str("    add.u64 %rd12, %rd5, %rd8;\n");
+            ptx.push_str("    ld.global.u16 %h2, [%rd12];\n");
+            ptx.push_str("    add.u64 %rd13, %rd5, %rd9;\n");
+            ptx.push_str("    ld.global.u16 %h3, [%rd13];\n");
+            ptx.push_str("    cvt.f32.f16 %f5, %h0;\n");
+            ptx.push_str("    cvt.f32.f16 %f6, %h1;\n");
+            ptx.push_str("    cvt.f32.f16 %f7, %h2;\n");
+            ptx.push_str("    cvt.f32.f16 %f8, %h3;\n");
+        } else {
+            ptx.push_str("    ld.global.f32 %f1, [%rd4];\n");
+            ptx.push_str("    ld.global.f32 %f2, [%rd4+4];\n");
+            ptx.push_str("    ld.global.f32 %f3, [%rd4+8];\n");
+            ptx.push_str("    ld.global.f32 %f4, [%rd4+12];\n");
+            ptx.push_str("    ld.global.f32 %f5, [%rd5];\n");
+            ptx.push_str("    add.u64 %rd11, %rd5, %rd6;\n");
+            ptx.push_str("    ld.global.f32 %f6, [%rd11];\n");
+            ptx.push_str("    add.u64 %rd12, %rd5, %rd8;\n");
+            ptx.push_str("    ld.global.f32 %f7, [%rd12];\n");
+            ptx.push_str("    add.u64 %rd13, %rd5, %rd9;\n");
+            ptx.push_str("    ld.global.f32 %f8, [%rd13];\n");
+        }
+        ptx.push_str("    fma.rn.f32 %f0,  %f1, %f5, %f0;\n");
+        ptx.push_str("    fma.rn.f32 %f10, %f2, %f6, %f10;\n");
+        ptx.push_str("    fma.rn.f32 %f11, %f3, %f7, %f11;\n");
+        ptx.push_str("    fma.rn.f32 %f12, %f4, %f8, %f12;\n");
+        ptx.push_str(&format!("    add.u64 %rd4, %rd4, {};\n", elem_bytes * 4));
+        ptx.push_str("    add.u64 %rd5, %rd5, %rd10;\n");
+        ptx.push_str("    mov.u32 %r8, %r10;\n");
+        ptx.push_str("    bra $gemv_loop4;\n\n");
+
+        ptx.push_str("$gemv_tail:\n");
         ptx.push_str("    setp.ge.u32 %p3, %r8, %r3;\n");
         ptx.push_str("    @%p3 bra $gemv_done;\n");
 
@@ -1103,8 +1272,11 @@ impl PtxGenerator {
         ptx.push_str(&format!("    add.u64 %rd4, %rd4, {};\n", elem_bytes));
         ptx.push_str("    add.u64 %rd5, %rd5, %rd6;\n");
         ptx.push_str("    add.u32 %r8, %r8, 1;\n");
-        ptx.push_str("    bra $gemv_loop;\n");
-        ptx.push_str("$gemv_done:\n\n");
+        ptx.push_str("    bra $gemv_tail;\n");
+        ptx.push_str("$gemv_done:\n");
+        ptx.push_str("    add.f32 %f0, %f0, %f10;\n");
+        ptx.push_str("    add.f32 %f11, %f11, %f12;\n");
+        ptx.push_str("    add.f32 %f0, %f0, %f11;\n\n");
 
         Self::emit_activation(&mut ptx, &["%f0".to_string()], "%f3", config.activation);
         ptx.push_str("    mad.lo.u32 %r9, %r4, %r2, %r5;\n");
@@ -1112,6 +1284,110 @@ impl PtxGenerator {
         ptx.push_str("    add.u64 %rd7, %rd3, %rd7;\n");
         ptx.push_str("    st.global.f32 [%rd7], %f0;\n");
         ptx.push_str("$gemv_exit:\n");
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+
+        ptx
+    }
+
+    /// Warp-per-output-row coalesced BF16 Linear/GEMV:
+    /// `y[n] = (residual ? y[n] : 0) + (bias ? bias[n] : 0) + sum_k x[k] * W[n, k]`
+    /// where `x` is `f32[K]`, `W` is `bf16[N, K]`, `y` is `f32[N]`.
+    /// Grid: `(ceil_div(N, 4), 1, 1)`, Block: `(128, 1, 1)`.
+    pub fn emit_linear_bf16_f32(
+        &self,
+        kernel_name: &str,
+        has_bias: bool,
+        add_residual: bool,
+    ) -> String {
+        let mut ptx = String::with_capacity(2048);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_x,\n");
+        ptx.push_str("    .param .u64 param_w,\n");
+        ptx.push_str("    .param .u64 param_y,\n");
+        if has_bias {
+            ptx.push_str("    .param .u64 param_bias,\n");
+        }
+        ptx.push_str("    .param .u32 param_n,\n");
+        ptx.push_str("    .param .u32 param_k\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 128, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .reg .pred %p<4>;\n");
+        ptx.push_str("    .reg .b16 %h<2>;\n");
+        ptx.push_str("    .reg .b32 %r<16>;\n");
+        ptx.push_str("    .reg .b64 %rd<16>;\n");
+        ptx.push_str("    .reg .f32 %f<10>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_x];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_w];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_y];\n");
+        if has_bias {
+            ptx.push_str("    ld.param.u64 %rd4, [param_bias];\n");
+        }
+        ptx.push_str("    ld.param.u32 %r1, [param_n];\n");
+        ptx.push_str("    ld.param.u32 %r2, [param_k];\n\n");
+
+        ptx.push_str("    mov.u32 %r3, %tid.x;\n");
+        ptx.push_str("    shr.u32 %r4, %r3, 5;\n"); // warp_id (0..3)
+        ptx.push_str("    and.b32 %r5, %r3, 31;\n"); // lane (0..31)
+        ptx.push_str("    mov.u32 %r6, %ctaid.x;\n");
+        ptx.push_str("    shl.b32 %r6, %r6, 2;\n");
+        ptx.push_str("    add.u32 %r6, %r6, %r4;\n"); // n_idx
+        ptx.push_str("    setp.ge.u32 %p1, %r6, %r1;\n");
+        ptx.push_str("    @%p1 bra $lbf16_exit;\n\n");
+
+        // W_row_base = W + n_idx * K * 2
+        ptx.push_str("    mul.wide.u32 %rd5, %r6, %r2;\n");
+        ptx.push_str("    shl.b64 %rd5, %rd5, 1;\n");
+        ptx.push_str("    add.u64 %rd5, %rd2, %rd5;\n");
+
+        ptx.push_str("    mov.f32 %f0, 0f00000000;\n");
+        ptx.push_str("    mov.u32 %r7, %r5;\n"); // k = lane
+        ptx.push_str("$lbf16_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p2, %r7, %r2;\n");
+        ptx.push_str("    @%p2 bra $lbf16_reduce;\n");
+        ptx.push_str("    mul.wide.u32 %rd6, %r7, 4;\n");
+        ptx.push_str("    add.u64 %rd6, %rd1, %rd6;\n");
+        ptx.push_str("    ld.global.f32 %f1, [%rd6];\n");
+        ptx.push_str("    mul.wide.u32 %rd7, %r7, 2;\n");
+        ptx.push_str("    add.u64 %rd7, %rd5, %rd7;\n");
+        ptx.push_str("    ld.global.u16 %h0, [%rd7];\n");
+        ptx.push_str("    cvt.u32.u16 %r8, %h0;\n");
+        ptx.push_str("    shl.b32 %r8, %r8, 16;\n");
+        ptx.push_str("    mov.b32 %f2, %r8;\n");
+        ptx.push_str("    fma.rn.f32 %f0, %f1, %f2, %f0;\n");
+        ptx.push_str("    add.u32 %r7, %r7, 32;\n");
+        ptx.push_str("    bra $lbf16_loop;\n\n");
+
+        ptx.push_str("$lbf16_reduce:\n");
+        for mask in [16u32, 8, 4, 2, 1] {
+            ptx.push_str(&format!(
+                "    shfl.sync.bfly.b32 %f3, %f0, {}, 0x1f, 0xffffffff;\n",
+                mask
+            ));
+            ptx.push_str("    add.f32 %f0, %f0, %f3;\n");
+        }
+
+        ptx.push_str("    setp.ne.u32 %p3, %r5, 0;\n");
+        ptx.push_str("    @%p3 bra $lbf16_exit;\n");
+        ptx.push_str("    mul.wide.u32 %rd8, %r6, 4;\n");
+        ptx.push_str("    add.u64 %rd9, %rd3, %rd8;\n");
+        if has_bias {
+            ptx.push_str("    add.u64 %rd10, %rd4, %rd8;\n");
+            ptx.push_str("    ld.global.f32 %f4, [%rd10];\n");
+            ptx.push_str("    add.f32 %f0, %f0, %f4;\n");
+        }
+        if add_residual {
+            ptx.push_str("    ld.global.f32 %f5, [%rd9];\n");
+            ptx.push_str("    add.f32 %f0, %f0, %f5;\n");
+        }
+        ptx.push_str("    st.global.f32 [%rd9], %f0;\n");
+        ptx.push_str("$lbf16_exit:\n");
         ptx.push_str("    ret;\n");
         ptx.push_str("}\n");
 
@@ -1285,7 +1561,42 @@ impl PtxGenerator {
     }
 
     pub fn emit_flash_attention(&self, kernel_name: &str, config: &FlashAttentionConfig) -> String {
+        self.emit_flash_attention_inner(kernel_name, config, config.num_heads, None)
+    }
+
+    pub fn emit_flash_attention_gqa(
+        &self,
+        kernel_name: &str,
+        config: &FlashAttentionConfig,
+        num_kv_heads: usize,
+    ) -> String {
+        self.emit_flash_attention_inner(kernel_name, config, num_kv_heads, None)
+    }
+
+    /// FlashAttention-2 with GQA and PagedAttention KV-cache block table indexing.
+    /// `K_cache` and `V_cache` layout: `[num_blocks, num_kv_heads, block_size, head_dim]`.
+    /// `block_table` layout: `[batch_size, max_blocks_per_seq]` (`u32` physical block IDs).
+    pub fn emit_flash_attention_paged(
+        &self,
+        kernel_name: &str,
+        config: &FlashAttentionConfig,
+        num_kv_heads: usize,
+        block_size: usize,
+    ) -> String {
+        self.emit_flash_attention_inner(kernel_name, config, num_kv_heads, Some(block_size.max(1)))
+    }
+
+    fn emit_flash_attention_inner(
+        &self,
+        kernel_name: &str,
+        config: &FlashAttentionConfig,
+        num_kv_heads: usize,
+        paged_block_size: Option<usize>,
+    ) -> String {
+        let num_kv = num_kv_heads.max(1);
+        let group_size = (config.num_heads / num_kv).max(1) as u32;
         let elems_per_thread = config.head_dim.div_ceil(64).max(1);
+        let is_paged = paged_block_size.is_some();
         let mut ptx = String::with_capacity(8192);
         ptx.push_str(".version 8.0\n");
         ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
@@ -1296,15 +1607,22 @@ impl PtxGenerator {
         ptx.push_str("    .param .u64 param_k,\n");
         ptx.push_str("    .param .u64 param_v,\n");
         ptx.push_str("    .param .u64 param_out,\n");
-        ptx.push_str("    .param .u32 param_seq_len,\n");
-        ptx.push_str("    .param .u32 param_head_dim\n");
+        if is_paged {
+            ptx.push_str("    .param .u64 param_block_table,\n");
+            ptx.push_str("    .param .u32 param_seq_len,\n");
+            ptx.push_str("    .param .u32 param_head_dim,\n");
+            ptx.push_str("    .param .u32 param_max_blocks_per_seq\n");
+        } else {
+            ptx.push_str("    .param .u32 param_seq_len,\n");
+            ptx.push_str("    .param .u32 param_head_dim\n");
+        }
         ptx.push_str(")\n");
         ptx.push_str(".maxntid 64, 1, 1\n");
         ptx.push_str("{\n");
         ptx.push_str("    .shared .align 16 .b8 smem_red[256];\n\n");
         ptx.push_str(&format!("    .reg .pred %p<{}>;\n", 8 + elems_per_thread));
         ptx.push_str(&format!("    .reg .pred %pc<{}>;\n", elems_per_thread));
-        ptx.push_str("    .reg .b32 %r<24>;\n");
+        ptx.push_str("    .reg .b32 %r<28>;\n");
         ptx.push_str("    .reg .b64 %rd<24>;\n");
         ptx.push_str("    .reg .f32 %f<20>;\n");
         ptx.push_str(&format!("    .reg .f32 %fq<{}>;\n", elems_per_thread));
@@ -1314,8 +1632,15 @@ impl PtxGenerator {
         ptx.push_str("    ld.param.u64 %rd2, [param_k];\n");
         ptx.push_str("    ld.param.u64 %rd3, [param_v];\n");
         ptx.push_str("    ld.param.u64 %rd4, [param_out];\n");
+        if is_paged {
+            ptx.push_str("    ld.param.u64 %rd20, [param_block_table];\n");
+        }
         ptx.push_str("    ld.param.u32 %r1,  [param_seq_len];\n");
-        ptx.push_str("    ld.param.u32 %r2,  [param_head_dim];\n\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_head_dim];\n");
+        if is_paged {
+            ptx.push_str("    ld.param.u32 %r19, [param_max_blocks_per_seq];\n");
+        }
+        ptx.push('\n');
 
         ptx.push_str("    mov.u32 %r3, %ctaid.x;\n");
         ptx.push_str("    mov.u32 %r4, %tid.x;\n");
@@ -1324,8 +1649,22 @@ impl PtxGenerator {
         ptx.push_str("    setp.ge.u32 %p0, %r3, %r1;\n");
         ptx.push_str("    @%p0 bra $fa_exit;\n\n");
 
-        ptx.push_str("    mul.lo.u32 %r6, %r1, %r2;\n");
-        ptx.push_str("    mul.lo.u32 %r6, %r5, %r6;\n");
+        ptx.push_str("    mul.lo.u32 %r17, %r1, %r2;\n");
+        ptx.push_str("    mul.lo.u32 %r6, %r5, %r17;\n");
+        if is_paged {
+            let num_q = config.num_heads.max(1) as u32;
+            ptx.push_str(&format!("    div.u32 %r20, %r5, {};\n", num_q));
+            ptx.push_str(&format!("    rem.u32 %r21, %r5, {};\n", num_q));
+            if group_size > 1 {
+                ptx.push_str(&format!("    div.u32 %r21, %r21, {};\n", group_size));
+            }
+            ptx.push_str("    mul.lo.u32 %r20, %r20, %r19;\n"); // batch_idx * max_blocks_per_seq
+        } else if group_size > 1 {
+            ptx.push_str(&format!("    div.u32 %r18, %r5, {};\n", group_size));
+            ptx.push_str("    mul.lo.u32 %r18, %r18, %r17;\n");
+        } else {
+            ptx.push_str("    mov.u32 %r18, %r6;\n");
+        }
         ptx.push_str("    mad.lo.u32 %r7, %r3, %r2, %r6;\n\n");
 
         ptx.push_str("    mov.u64 %rd11, smem_red;\n");
@@ -1366,7 +1705,24 @@ impl PtxGenerator {
         ptx.push_str("    setp.ge.u32 %p2, %r8, %r9;\n");
         ptx.push_str("    @%p2 bra $fa_j_done;\n\n");
 
-        ptx.push_str("    mad.lo.u32 %r11, %r8, %r2, %r6;\n");
+        if let Some(bs) = paged_block_size {
+            let bs_u32 = bs as u32;
+            let num_kv_u32 = num_kv as u32;
+            ptx.push_str(&format!("    div.u32 %r22, %r8, {};\n", bs_u32));
+            ptx.push_str(&format!("    rem.u32 %r23, %r8, {};\n", bs_u32));
+            ptx.push_str("    add.u32 %r25, %r20, %r22;\n");
+            ptx.push_str("    mul.wide.u32 %rd21, %r25, 4;\n");
+            ptx.push_str("    add.u64 %rd21, %rd20, %rd21;\n");
+            ptx.push_str("    ld.global.u32 %r24, [%rd21];\n");
+            ptx.push_str(&format!(
+                "    mad.lo.u32 %r11, %r24, {}, %r21;\n",
+                num_kv_u32
+            ));
+            ptx.push_str(&format!("    mad.lo.u32 %r11, %r11, {}, %r23;\n", bs_u32));
+            ptx.push_str("    mul.lo.u32 %r11, %r11, %r2;\n");
+        } else {
+            ptx.push_str("    mad.lo.u32 %r11, %r8, %r2, %r18;\n");
+        }
         ptx.push_str("    mov.f32 %f8, 0f00000000;\n");
         for e in 0..elems_per_thread {
             ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", e * 64));
@@ -1439,6 +1795,389 @@ impl PtxGenerator {
 
         ptx
     }
+
+    /// Tensor-Core (`mma.sync.aligned.m16n8k16`, FP16 inputs -> F32 output) FlashAttention-2
+    /// with online softmax, causal masking, and GQA support (`head_dim <= 64`).
+    /// Grid: `(ceil_div(seq_len, 16), batch * num_q_heads, 1)`, Block: `(32, 1, 1)`.
+    pub fn emit_flash_attention_tc(
+        &self,
+        kernel_name: &str,
+        config: &FlashAttentionConfig,
+        num_kv_heads: usize,
+    ) -> String {
+        assert!(
+            self.target_sm >= 80,
+            "Tensor-Core FlashAttention-2 requires sm_80+, got sm_{}",
+            self.target_sm
+        );
+        let num_kv = num_kv_heads.max(1);
+        let group_size = (config.num_heads / num_kv).max(1) as u32;
+
+        let mut ptx = String::with_capacity(16384);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_q,\n");
+        ptx.push_str("    .param .u64 param_k,\n");
+        ptx.push_str("    .param .u64 param_v,\n");
+        ptx.push_str("    .param .u64 param_out,\n");
+        ptx.push_str("    .param .u32 param_seq_len,\n");
+        ptx.push_str("    .param .u32 param_head_dim\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 32, 1, 1\n");
+        ptx.push_str("{\n");
+        // smem_q: 0..2048, smem_k: 2048..4096, smem_v: 4096..6144 (16x64 f16 each)
+        ptx.push_str("    .shared .align 16 .b8 smem[6144];\n\n");
+        ptx.push_str("    .reg .pred %p<12>;\n");
+        ptx.push_str("    .reg .b16 %h<10>;\n");
+        ptx.push_str("    .reg .b32 %a<4>;\n");
+        ptx.push_str("    .reg .b32 %b<4>;\n");
+        ptx.push_str("    .reg .f32 %s<8>;\n");
+        ptx.push_str("    .reg .f32 %o<32>;\n");
+        ptx.push_str("    .reg .f32 %f<28>;\n");
+        ptx.push_str("    .reg .b32 %r<48>;\n");
+        ptx.push_str("    .reg .b64 %rd<24>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_q];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_k];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_v];\n");
+        ptx.push_str("    ld.param.u64 %rd4, [param_out];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_seq_len];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_head_dim];\n\n");
+
+        ptx.push_str("    mov.u32 %r3, %ctaid.x;\n");
+        ptx.push_str("    shl.b32 %r3, %r3, 4;\n"); // q_row_base = ctaid.x * 16
+        ptx.push_str("    mov.u32 %r4, %tid.x;\n"); // lane = 0..31
+        ptx.push_str("    mov.u32 %r5, %ctaid.y;\n"); // q_head_global
+
+        ptx.push_str("    mul.lo.u32 %r6, %r1, %r2;\n");
+        ptx.push_str("    mul.lo.u32 %r7, %r5, %r6;\n"); // q_head_elem_base
+        if group_size > 1 {
+            ptx.push_str(&format!("    div.u32 %r8, %r5, {};\n", group_size));
+            ptx.push_str("    mul.lo.u32 %r8, %r8, %r6;\n"); // kv_head_elem_base
+        } else {
+            ptx.push_str("    mov.u32 %r8, %r7;\n");
+        }
+
+        // smem base (32-bit shared)
+        ptx.push_str("    mov.u32 %r10, smem;\n");
+        // lane geometry: groupID = tid >> 2 (0..7), thread_in_group = (tid & 3) * 2
+        ptx.push_str("    shr.u32 %r11, %r4, 2;\n");
+        ptx.push_str("    and.b32 %r12, %r4, 3;\n");
+        ptx.push_str("    shl.b32 %r12, %r12, 1;\n");
+        // ldmatrix lane offset: (tid & 15) * 128 + (tid >> 4) * 16
+        ptx.push_str("    and.b32 %r13, %r4, 15;\n");
+        ptx.push_str("    shl.b32 %r13, %r13, 7;\n");
+        ptx.push_str("    shr.u32 %r14, %r4, 4;\n");
+        ptx.push_str("    shl.b32 %r14, %r14, 4;\n");
+        ptx.push_str("    add.u32 %r15, %r13, %r14;\n\n");
+
+        // Zero O[16, 64] accumulators, init m0=m1=-inf, l0=l1=0
+        for i in 0..32 {
+            ptx.push_str(&format!("    mov.f32 %o{}, 0f00000000;\n", i));
+        }
+        ptx.push_str("    mov.f32 %f0, 0fFF800000;\n"); // m0 = -inf
+        ptx.push_str("    mov.f32 %f1, 0fFF800000;\n"); // m1 = -inf
+        ptx.push_str("    mov.f32 %f2, 0f00000000;\n"); // l0 = 0
+        ptx.push_str("    mov.f32 %f3, 0f00000000;\n"); // l1 = 0
+        ptx.push_str("    cvt.rn.f32.u32 %f4, %r2;\n");
+        ptx.push_str("    rsqrt.approx.f32 %f4, %f4;\n"); // scale = 1/sqrt(head_dim)
+        ptx.push_str("    mov.f32 %f5, 0f3FB8AA3B;\n\n"); // log2(e)
+
+        // Load Q[16, 64] (f16) -> smem[0..2048] via cp.async (4 chunks/thread)
+        for it in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", it * 32));
+            ptx.push_str("    shr.u32 %r17, %r16, 3;\n");
+            ptx.push_str("    and.b32 %r18, %r16, 7;\n");
+            ptx.push_str("    shl.b32 %r19, %r17, 7;\n");
+            ptx.push_str("    shl.b32 %r20, %r18, 4;\n");
+            ptx.push_str("    add.u32 %r21, %r19, %r20;\n");
+            ptx.push_str("    add.u32 %r21, %r10, %r21;\n"); // smem dst
+
+            ptx.push_str("    add.u32 %r22, %r3, %r17;\n"); // q_row
+            ptx.push_str("    shl.b32 %r23, %r18, 3;\n"); // col
+            ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r7;\n");
+            ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
+            ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
+            ptx.push_str("    add.u64 %rd5, %rd1, %rd5;\n");
+            ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
+            ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
+            ptx.push_str("    and.pred %p1, %p1, %p2;\n");
+            ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
+            ptx.push_str("    cp.async.ca.shared.global [%r21], [%rd5], 16, %r25;\n");
+        }
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    cp.async.wait_group 0;\n");
+        ptx.push_str("    bar.sync 0;\n\n");
+
+        // Causal loop bound: j_limit = min(seq_len, q_row_base + 16) if causal else seq_len
+        if config.is_causal {
+            ptx.push_str("    add.u32 %r26, %r3, 16;\n");
+            ptx.push_str("    min.u32 %r27, %r1, %r26;\n");
+        } else {
+            ptx.push_str("    mov.u32 %r27, %r1;\n");
+        }
+        ptx.push_str("    mov.u32 %r28, 0;\n\n"); // j_base = 0
+
+        ptx.push_str("$fatc_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p3, %r28, %r27;\n");
+        ptx.push_str("    @%p3 bra $fatc_done;\n\n");
+
+        // Load K[16, 64] -> smem[2048..4096] and V[16, 64] -> smem[4096..6144]
+        for it in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", it * 32));
+            ptx.push_str("    shr.u32 %r17, %r16, 3;\n");
+            ptx.push_str("    and.b32 %r18, %r16, 7;\n");
+            ptx.push_str("    shl.b32 %r19, %r17, 7;\n");
+            ptx.push_str("    shl.b32 %r20, %r18, 4;\n");
+            ptx.push_str("    add.u32 %r21, %r19, %r20;\n");
+            ptx.push_str("    add.u32 %r29, %r10, 2048;\n");
+            ptx.push_str("    add.u32 %r29, %r29, %r21;\n"); // smem_k dst
+            ptx.push_str("    add.u32 %r30, %r29, 2048;\n"); // smem_v dst
+
+            ptx.push_str("    add.u32 %r22, %r28, %r17;\n"); // kv_row
+            ptx.push_str("    shl.b32 %r23, %r18, 3;\n"); // col
+            ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r8;\n");
+            ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
+            ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
+            ptx.push_str("    add.u64 %rd6, %rd2, %rd5;\n");
+            ptx.push_str("    add.u64 %rd7, %rd3, %rd5;\n");
+            ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
+            ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
+            ptx.push_str("    and.pred %p1, %p1, %p2;\n");
+            ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
+            ptx.push_str("    cp.async.ca.shared.global [%r29], [%rd6], 16, %r25;\n");
+            ptx.push_str("    cp.async.ca.shared.global [%r30], [%rd7], 16, %r25;\n");
+        }
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    cp.async.wait_group 0;\n");
+        ptx.push_str("    bar.sync 0;\n\n");
+
+        // Zero S[16, 16]
+        for i in 0..8 {
+            ptx.push_str(&format!("    mov.f32 %s{}, 0f00000000;\n", i));
+        }
+        // S = Q * K^T across 4 k-chunks of 16 (head_dim <= 64)
+        for kc in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r31, %r15, {};\n", kc * 32));
+            ptx.push_str("    add.u32 %r32, %r10, %r31;\n");
+            ptx.push_str("    add.u32 %r33, %r32, 2048;\n");
+            ptx.push_str(
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r32];\n",
+            );
+            ptx.push_str(
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%r33];\n",
+            );
+            ptx.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%s0, %s1, %s2, %s3}, {%a0, %a1, %a2, %a3}, {%b0, %b2}, {%s0, %s1, %s2, %s3};\n");
+            ptx.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%s4, %s5, %s6, %s7}, {%a0, %a1, %a2, %a3}, {%b1, %b3}, {%s4, %s5, %s6, %s7};\n");
+        }
+
+        // Scale S and apply seq_len + causal masks
+        for i in 0..8 {
+            ptx.push_str(&format!("    mul.f32 %s{i}, %s{i}, %f4;\n"));
+        }
+        // Row indices for this lane: r34 = q_row_base + groupID, r35 = q_row_base + groupID + 8
+        ptx.push_str("    add.u32 %r34, %r3, %r11;\n");
+        ptx.push_str("    add.u32 %r35, %r34, 8;\n");
+        // Col indices for this lane: r36..r39 = j_base + {c0, c1, c8, c9}
+        ptx.push_str("    add.u32 %r36, %r28, %r12;\n");
+        ptx.push_str("    add.u32 %r37, %r36, 1;\n");
+        ptx.push_str("    add.u32 %r38, %r36, 8;\n");
+        ptx.push_str("    add.u32 %r39, %r36, 9;\n");
+
+        let mask_cases = [
+            (0, "%r34", "%r36"),
+            (1, "%r34", "%r37"),
+            (2, "%r35", "%r36"),
+            (3, "%r35", "%r37"),
+            (4, "%r34", "%r38"),
+            (5, "%r34", "%r39"),
+            (6, "%r35", "%r38"),
+            (7, "%r35", "%r39"),
+        ];
+        for (si, rreg, creg) in mask_cases {
+            ptx.push_str(&format!("    setp.ge.u32 %p4, {}, %r1;\n", creg));
+            if config.is_causal {
+                ptx.push_str(&format!("    setp.gt.u32 %p5, {}, {};\n", creg, rreg));
+                ptx.push_str("    or.pred %p4, %p4, %p5;\n");
+            }
+            ptx.push_str(&format!("    @%p4 mov.f32 %s{}, 0fFF800000;\n", si));
+        }
+
+        // Row-wise max across 4 threads in group (shfl.bfly mask 1, 2)
+        ptx.push_str("    max.f32 %f6, %s0, %s1;\n");
+        ptx.push_str("    max.f32 %f7, %s4, %s5;\n");
+        ptx.push_str("    max.f32 %f6, %f6, %f7;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f6, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f6, %f6, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f6, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f6, %f6, %f8;\n"); // row0_max
+
+        ptx.push_str("    max.f32 %f9, %s2, %s3;\n");
+        ptx.push_str("    max.f32 %f10, %s6, %s7;\n");
+        ptx.push_str("    max.f32 %f9, %f9, %f10;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f9, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f9, %f9, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f9, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f9, %f9, %f8;\n"); // row1_max
+
+        // m_new, alpha = exp2((m_old - m_new) * log2e)
+        ptx.push_str("    max.f32 %f11, %f0, %f6;\n"); // m0_new
+        ptx.push_str("    sub.f32 %f12, %f0, %f11;\n");
+        ptx.push_str("    mul.f32 %f12, %f12, %f5;\n");
+        ptx.push_str("    ex2.approx.f32 %f12, %f12;\n");
+        ptx.push_str("    setp.eq.f32 %p6, %f0, 0fFF800000;\n");
+        ptx.push_str("    @%p6 mov.f32 %f12, 0f00000000;\n"); // alpha0
+
+        ptx.push_str("    max.f32 %f13, %f1, %f9;\n"); // m1_new
+        ptx.push_str("    sub.f32 %f14, %f1, %f13;\n");
+        ptx.push_str("    mul.f32 %f14, %f14, %f5;\n");
+        ptx.push_str("    ex2.approx.f32 %f14, %f14;\n");
+        ptx.push_str("    setp.eq.f32 %p7, %f1, 0fFF800000;\n");
+        ptx.push_str("    @%p7 mov.f32 %f14, 0f00000000;\n"); // alpha1
+
+        // p_i = exp2((s_i - m_new) * log2e), guarding -inf
+        for i in 0..8 {
+            let mreg = if i % 4 < 2 { "%f11" } else { "%f13" };
+            ptx.push_str(&format!("    setp.eq.f32 %p8, %s{}, 0fFF800000;\n", i));
+            ptx.push_str(&format!("    sub.f32 %f15, %s{}, {};\n", i, mreg));
+            ptx.push_str("    mul.f32 %f15, %f15, %f5;\n");
+            ptx.push_str("    ex2.approx.f32 %f15, %f15;\n");
+            ptx.push_str("    @%p8 mov.f32 %f15, 0f00000000;\n");
+            ptx.push_str(&format!("    mov.f32 %s{}, %f15;\n", i));
+        }
+
+        // Row sums of P
+        ptx.push_str("    add.f32 %f16, %s0, %s1;\n");
+        ptx.push_str("    add.f32 %f17, %s4, %s5;\n");
+        ptx.push_str("    add.f32 %f16, %f16, %f17;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f16, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f16, %f16, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f16, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f16, %f16, %f8;\n");
+
+        ptx.push_str("    add.f32 %f18, %s2, %s3;\n");
+        ptx.push_str("    add.f32 %f19, %s6, %s7;\n");
+        ptx.push_str("    add.f32 %f18, %f18, %f19;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f18, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f18, %f18, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f18, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f18, %f18, %f8;\n");
+
+        // Update l0, l1, m0, m1
+        ptx.push_str("    fma.rn.f32 %f2, %f2, %f12, %f16;\n");
+        ptx.push_str("    fma.rn.f32 %f3, %f3, %f14, %f18;\n");
+        ptx.push_str("    mov.f32 %f0, %f11;\n");
+        ptx.push_str("    mov.f32 %f1, %f13;\n");
+
+        // Rescale O[16, 64]
+        for half_idx in 0..8 {
+            let base = half_idx * 4;
+            ptx.push_str(&format!("    mul.f32 %o{}, %o{}, %f12;\n", base, base));
+            ptx.push_str(&format!(
+                "    mul.f32 %o{}, %o{}, %f12;\n",
+                base + 1,
+                base + 1
+            ));
+            ptx.push_str(&format!(
+                "    mul.f32 %o{}, %o{}, %f14;\n",
+                base + 2,
+                base + 2
+            ));
+            ptx.push_str(&format!(
+                "    mul.f32 %o{}, %o{}, %f14;\n",
+                base + 3,
+                base + 3
+            ));
+        }
+
+        // Pack P (%s0..%s7) -> %a0..%a3 (f16x2)
+        for (ai, (lo, hi)) in [(0, (0, 1)), (1, (2, 3)), (2, (4, 5)), (3, (6, 7))] {
+            ptx.push_str(&format!("    cvt.rn.f16.f32 %h0, %s{};\n", lo));
+            ptx.push_str(&format!("    cvt.rn.f16.f32 %h1, %s{};\n", hi));
+            ptx.push_str(&format!("    mov.b32 %a{}, {{%h0, %h1}};\n", ai));
+        }
+
+        // O += P * V across 4 d-chunks of 16 (64 cols)
+        for dc in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r40, %r15, {};\n", 4096 + dc * 32));
+            ptx.push_str("    add.u32 %r40, %r10, %r40;\n");
+            ptx.push_str("    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%r40];\n");
+            let o0 = (dc * 2) * 4;
+            let o1 = (dc * 2 + 1) * 4;
+            ptx.push_str(&format!(
+                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%o{}, %o{}, %o{}, %o{}}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%o{}, %o{}, %o{}, %o{}}};\n",
+                o0, o0 + 1, o0 + 2, o0 + 3, o0, o0 + 1, o0 + 2, o0 + 3
+            ));
+            ptx.push_str(&format!(
+                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%o{}, %o{}, %o{}, %o{}}}, {{%a0, %a1, %a2, %a3}}, {{%b2, %b3}}, {{%o{}, %o{}, %o{}, %o{}}};\n",
+                o1, o1 + 1, o1 + 2, o1 + 3, o1, o1 + 1, o1 + 2, o1 + 3
+            ));
+        }
+
+        ptx.push_str("    bar.sync 0;\n");
+        ptx.push_str("    add.u32 %r28, %r28, 16;\n");
+        ptx.push_str("    bra $fatc_loop;\n\n");
+
+        ptx.push_str("$fatc_done:\n");
+        ptx.push_str("    div.rn.f32 %f20, 0f3F800000, %f2;\n");
+        ptx.push_str("    div.rn.f32 %f21, 0f3F800000, %f3;\n");
+        ptx.push_str("    add.u32 %r34, %r3, %r11;\n");
+        ptx.push_str("    add.u32 %r35, %r34, 8;\n");
+        ptx.push_str("    setp.lt.u32 %p9, %r34, %r1;\n");
+        ptx.push_str("    setp.lt.u32 %p10, %r35, %r1;\n");
+
+        for h_idx in 0..8u32 {
+            let base = h_idx * 4;
+            ptx.push_str(&format!("    mul.f32 %o{}, %o{}, %f20;\n", base, base));
+            ptx.push_str(&format!(
+                "    mul.f32 %o{}, %o{}, %f20;\n",
+                base + 1,
+                base + 1
+            ));
+            ptx.push_str(&format!(
+                "    mul.f32 %o{}, %o{}, %f21;\n",
+                base + 2,
+                base + 2
+            ));
+            ptx.push_str(&format!(
+                "    mul.f32 %o{}, %o{}, %f21;\n",
+                base + 3,
+                base + 3
+            ));
+
+            ptx.push_str(&format!("    add.u32 %r41, %r12, {};\n", h_idx * 8));
+            ptx.push_str("    setp.lt.u32 %p11, %r41, %r2;\n");
+            ptx.push_str("    and.pred %p1, %p9, %p11;\n");
+            ptx.push_str("    and.pred %p2, %p10, %p11;\n");
+
+            ptx.push_str("    mad.lo.u32 %r42, %r34, %r2, %r7;\n");
+            ptx.push_str("    add.u32 %r42, %r42, %r41;\n");
+            ptx.push_str("    mul.wide.u32 %rd10, %r42, 4;\n");
+            ptx.push_str("    add.u64 %rd10, %rd4, %rd10;\n");
+            ptx.push_str(&format!(
+                "    @%p1 st.global.v2.f32 [%rd10], {{%o{}, %o{}}};\n",
+                base,
+                base + 1
+            ));
+
+            ptx.push_str("    mad.lo.u32 %r43, %r35, %r2, %r7;\n");
+            ptx.push_str("    add.u32 %r43, %r43, %r41;\n");
+            ptx.push_str("    mul.wide.u32 %rd11, %r43, 4;\n");
+            ptx.push_str("    add.u64 %rd11, %rd4, %rd11;\n");
+            ptx.push_str(&format!(
+                "    @%p2 st.global.v2.f32 [%rd11], {{%o{}, %o{}}};\n",
+                base + 2,
+                base + 3
+            ));
+        }
+
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
 }
 
 #[cfg(test)]
@@ -1457,7 +2196,7 @@ mod tests {
         let ptx64 = gen.emit_tensor_core_gemm("gemm_async_64", &cfg_64);
         assert!(ptx64.contains(".target sm_86"));
         assert!(ptx64.contains(".maxntid 128, 1, 1"));
-        assert!(ptx64.contains(".shared .align 16 .b8 smem[8192]"));
+        assert!(ptx64.contains(".shared .align 16 .b8 smem[12288]"));
         assert!(ptx64.contains("cp.async.ca.shared.global"));
         assert!(ptx64.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"));
         assert!(ptx64.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
@@ -1644,8 +2383,32 @@ mod tests {
         let last_mma = ptx.rfind("mma.sync.aligned.m16n8k16").unwrap();
         let tail = &ptx[last_mma..];
         let bar = tail.find("bar.sync 0").expect("end-of-iteration barrier");
-        let next = tail.find("mov.u32 %r8, %r18").unwrap();
+        let next = tail.find("add.u32 %r8, %r8, 16").unwrap();
         assert!(bar < next);
+        assert!(ptx.contains("cp.async.wait_group 2"));
+    }
+
+    #[test]
+    fn test_bf16_tensor_core_ptx() {
+        let cfg = GemmConfig {
+            use_tensor_cores: true,
+            a_dtype: DType::BF16,
+            b_dtype: DType::BF16,
+            ..GemmConfig::default()
+        };
+        let ptx = PtxGenerator::new(86).emit_tensor_core_gemm("gemm_bf16", &cfg);
+        assert!(ptx.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+    }
+
+    #[test]
+    fn test_flash_attention_gqa_ptx() {
+        let cfg = FlashAttentionConfig {
+            num_heads: 32,
+            head_dim: 64,
+            ..FlashAttentionConfig::default()
+        };
+        let ptx = PtxGenerator::new(86).emit_flash_attention_gqa("fa_gqa", &cfg, 8);
+        assert!(ptx.contains("div.u32 %r18, %r5, 4"));
     }
 
     #[test]
