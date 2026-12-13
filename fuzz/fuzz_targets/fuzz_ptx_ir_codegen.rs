@@ -44,7 +44,11 @@ fuzz_target!(|data: &[u8]| {
         acc_dtype: DType::F32,
         use_swizzle: (data[3] & 2) != 0,
         use_tensor_cores: (data[3] & 4) != 0,
-        activation: act,
+        activation: if dtype == DType::I4 {
+            Activation::None
+        } else {
+            act
+        },
     };
 
     let ptx_gen = PtxGenerator::new(sm);
