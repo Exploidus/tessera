@@ -1,0 +1,30 @@
+[package]
+name = "tessera-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tessera-gpu = { path = "../crates/tessera" }
+tessera-ir = { path = "../crates/tessera-ir" }
+tessera-backend-ptx = { path = "../crates/tessera-backend-ptx" }
+tessera-backend-spirv = { path = "../crates/tessera-backend-spirv" }
+tessera-backend-metal = { path = "../crates/tessera-backend-metal" }
+
+[[bin]]
+name = "fuzz_weights_loader"
+path = "fuzz_targets/fuzz_weights_loader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ptx_ir_codegen"
+path = "fuzz_targets/fuzz_ptx_ir_codegen.rs"
+test = false
+doc = false
+bench = false

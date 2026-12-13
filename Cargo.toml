@@ -8,6 +8,7 @@ members = [
     "crates/tessera-py",
     "crates/tessera",
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]

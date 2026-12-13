@@ -1,0 +1,70 @@
+#![no_main]
+use libfuzzer_sys::fuzz_target;
+use tessera_backend_metal::MetalGenerator;
+use tessera_backend_ptx::PtxGenerator;
+use tessera_backend_spirv::SpirvGenerator;
+use tessera_ir::{Activation, DType, FlashAttentionConfig, GemmConfig};
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() < 8 {
+        return;
+    }
+    let sm = match data[0] % 4 {
+        0 => 75,
+        1 => 80,
+        2 => 86,
+        _ => 90,
+    };
+    let dtype = match data[1] % 5 {
+        0 => DType::F16,
+        1 => DType::BF16,
+        2 => DType::F32,
+        3 => DType::FP8E4M3,
+        _ => DType::INT4,
+    };
+    let act = match data[2] % 5 {
+        0 => Activation::None,
+        1 => Activation::ReLU,
+        2 => Activation::GELU,
+        3 => Activation::Sigmoid,
+        _ => Activation::Swish,
+    };
+    let is_128 = (data[3] & 1) != 0;
+    let cfg = GemmConfig {
+        block_m: if is_128 { 128 } else { 64 },
+        block_n: if is_128 { 128 } else { 64 },
+        block_k: 16,
+        warp_m: 32,
+        warp_n: if is_128 { 64 } else { 32 },
+        num_threads: if is_128 { 256 } else { 128 },
+        a_dtype: dtype,
+        b_dtype: dtype,
+        c_dtype: DType::F32,
+        acc_dtype: DType::F32,
+        use_swizzle: (data[3] & 2) != 0,
+        use_tensor_cores: (data[3] & 4) != 0,
+        activation: act,
+    };
+
+    let ptx_gen = PtxGenerator::new(sm);
+    let _ = ptx_gen.emit_tensor_core_gemm("fuzz_tc", &cfg);
+    let _ = ptx_gen.emit_gemv_decode("fuzz_gemv", &cfg);
+    if sm >= 90 {
+        let _ = ptx_gen.emit_hopper_wgmma_gemm("fuzz_wgmma", &cfg);
+    }
+
+    let fa_cfg = FlashAttentionConfig {
+        batch_size: ((data[4] % 4) + 1) as usize,
+        num_heads: ((data[5] % 8) + 1) as usize,
+        seq_len: ((data[6] as usize % 64) + 1) * 16,
+        head_dim: 64,
+        is_causal: (data[7] & 1) != 0,
+    };
+    let _ = ptx_gen.emit_flash_attention("fuzz_fa", &fa_cfg);
+    if sm >= 80 {
+        let _ = ptx_gen.emit_flash_attention_tc("fuzz_fa_tc", &fa_cfg, fa_cfg.num_heads);
+    }
+
+    let _ = SpirvGenerator::new().emit_gemm("fuzz_spv", &cfg);
+    let _ = MetalGenerator::new().emit_metal_gemm("fuzz_mtl", &cfg);
+});

@@ -628,30 +628,8 @@ impl PtxGenerator {
 
         ptx.push_str("$mw_loop:\n");
         ptx.push_str("    setp.lt.u32 %p2, %r18, %r3;\n");
-        ptx.push_str("    @!%p2 bra $mw_last_wait;\n\n");
-
-        Self::emit_mw_cp_async_stage(
-            &mut ptx,
-            "%r18",
-            "%r19",
-            bm,
-            bn,
-            num_threads,
-            a_stage_bytes,
-            stage_bytes,
-        );
-        ptx.push_str("    cp.async.commit_group;\n");
-        ptx.push_str("    cp.async.wait_group 2;\n");
-        ptx.push_str("    add.u32 %r18, %r18, 16;\n");
-        ptx.push_str("    add.u32 %r19, %r19, 1;\n");
-        ptx.push_str("    setp.eq.u32 %p11, %r19, 3;\n");
-        ptx.push_str("    @%p11 mov.u32 %r19, 0;\n");
-        ptx.push_str("    bra $mw_compute;\n\n");
-
-        ptx.push_str("$mw_last_wait:\n");
-        ptx.push_str("    cp.async.wait_group 0;\n\n");
-
-        ptx.push_str("$mw_compute:\n");
+        ptx.push_str("    @%p2 cp.async.wait_group 1;\n");
+        ptx.push_str("    @!%p2 cp.async.wait_group 0;\n");
         ptx.push_str("    bar.sync 0;\n");
         ptx.push_str(&format!("    mul.lo.u32 %r20, %r17, {};\n", stage_bytes));
         ptx.push_str("    add.u32 %r60, %r16, %r20;\n"); // A stage base (shared, 32-bit)
@@ -693,6 +671,25 @@ impl PtxGenerator {
             ));
         }
 
+        // Prefetch next stage while mma.sync runs (safe: stage_w was consumed before bar.sync 0 above).
+        ptx.push_str("    @!%p2 bra $mw_skip_pref;\n");
+        Self::emit_mw_cp_async_stage(
+            &mut ptx,
+            "%r18",
+            "%r19",
+            bm,
+            bn,
+            num_threads,
+            a_stage_bytes,
+            stage_bytes,
+        );
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    add.u32 %r18, %r18, 16;\n");
+        ptx.push_str("    add.u32 %r19, %r19, 1;\n");
+        ptx.push_str("    setp.eq.u32 %p11, %r19, 3;\n");
+        ptx.push_str("    @%p11 mov.u32 %r19, 0;\n");
+        ptx.push_str("$mw_skip_pref:\n");
+
         for wm in 0..warp_m_tiles {
             let a_off = wm * 4;
             for nh in 0..n_halves {
@@ -709,9 +706,6 @@ impl PtxGenerator {
             }
         }
 
-        // every warp must finish reading this stage before the next iteration's
-        // cp.async overwrites it (write-after-read hazard)
-        ptx.push_str("    bar.sync 0;\n");
         ptx.push_str("    add.u32 %r8, %r8, 16;\n");
         ptx.push_str("    add.u32 %r17, %r17, 1;\n");
         ptx.push_str("    setp.eq.u32 %p12, %r17, 3;\n");
@@ -2525,13 +2519,13 @@ mod tests {
         let ptx = PtxGenerator::new(86).emit_tensor_core_gemm("mw", &cfg);
         assert!(!ptx.contains("cvta.shared"));
         assert!(ptx.contains("cp.async.cg.shared.global [%r45], [%rd20], 16, %r58"));
-        // barrier between the last mma of an iteration and the next prefetch
-        let last_mma = ptx.rfind("mma.sync.aligned.m16n8k16").unwrap();
-        let tail = &ptx[last_mma..];
-        let bar = tail.find("bar.sync 0").expect("end-of-iteration barrier");
-        let next = tail.find("add.u32 %r8, %r8, 16").unwrap();
-        assert!(bar < next);
-        assert!(ptx.contains("cp.async.wait_group 2"));
+        // barrier between cp.async.wait_group and ldmatrix/next prefetch
+        let loop_pos = ptx.find("$mw_loop:").unwrap();
+        let loop_body = &ptx[loop_pos..];
+        let bar = loop_body.find("bar.sync 0").expect("loop barrier");
+        let ldmat = loop_body.find("ldmatrix.sync.aligned").unwrap();
+        assert!(bar < ldmat);
+        assert!(ptx.contains("cp.async.wait_group 1"));
     }
 
     #[test]

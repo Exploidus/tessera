@@ -53,6 +53,28 @@ jobs:
       - name: Build release binaries
         run: cargo build --workspace --release
 
+  deny:
+    name: License & Advisory Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  fuzz:
+    name: Smoke Fuzzing (GGUF/Safetensors + Codegen)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz weight loaders (15s)
+        run: cargo +nightly fuzz run fuzz_weights_loader -- -max_total_time=15
+      - name: Fuzz IR & PTX/SPIR-V/Metal codegen (15s)
+        run: cargo +nightly fuzz run fuzz_ptx_ir_codegen -- -max_total_time=15
+
   gpu-hardware:
     name: Self-Hosted GPU Hardware Suite (CUDA + Vulkan)
     if: github.event_name == 'workflow_dispatch' && inputs.run_self_hosted_gpu == true
