@@ -2178,6 +2178,92 @@ impl PtxGenerator {
         ptx.push_str("}\n");
         ptx
     }
+
+    /// Hopper (`sm_90a`) TMA (`cp.async.bulk.tensor.2d`) + Warpgroup MMA (`wgmma.mma_async.m64n64k16`) kernel.
+    /// Emits PTX ISA 8.4 targeting `sm_90a` with `mbarrier` synchronization for asynchronous tensor loads.
+    pub fn emit_hopper_wgmma_gemm(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        assert!(
+            self.target_sm >= 90,
+            "Hopper TMA/WGMMA requires sm_90+, got sm_{}",
+            self.target_sm
+        );
+        let mma_ty = if config.a_dtype == DType::BF16 {
+            "bf16"
+        } else {
+            "f16"
+        };
+        let mut ptx = String::with_capacity(4096);
+        ptx.push_str(".version 8.4\n");
+        ptx.push_str(".target sm_90a\n");
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_tma_a,\n");
+        ptx.push_str("    .param .u64 param_tma_b,\n");
+        ptx.push_str("    .param .u64 param_c,\n");
+        ptx.push_str("    .param .u32 param_m,\n");
+        ptx.push_str("    .param .u32 param_n,\n");
+        ptx.push_str("    .param .u32 param_k\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 128, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .shared .align 128 .b8 smem_a[2048];\n");
+        ptx.push_str("    .shared .align 128 .b8 smem_b[2048];\n");
+        ptx.push_str("    .shared .align 8 .b64 mbar;\n");
+        ptx.push_str("    .reg .pred %p<4>;\n");
+        ptx.push_str("    .reg .f32 %d<32>;\n");
+        ptx.push_str("    .reg .f32 %act_t;\n");
+        ptx.push_str("    .reg .b32 %r<16>;\n");
+        ptx.push_str("    .reg .b64 %rd<12>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_tma_a];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_tma_b];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_c];\n");
+        ptx.push_str("    ld.param.u32 %r1, [param_m];\n");
+        ptx.push_str("    ld.param.u32 %r2, [param_n];\n");
+        ptx.push_str("    ld.param.u32 %r3, [param_k];\n\n");
+
+        for i in 0..32 {
+            ptx.push_str(&format!("    mov.f32 %d{}, 0f00000000;\n", i));
+        }
+        ptx.push_str("    mov.u32 %r4, %tid.x;\n");
+        ptx.push_str("    setp.eq.u32 %p1, %r4, 0;\n");
+        ptx.push_str("    @%p1 mbarrier.init.shared.b64 [mbar], 1;\n");
+        ptx.push_str("    bar.sync 0;\n\n");
+
+        ptx.push_str("    mov.u32 %r5, 0;\n");
+        ptx.push_str("    mov.u32 %r6, 0;\n");
+        ptx.push_str("$hopper_k_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p2, %r5, %r3;\n");
+        ptx.push_str("    @%p2 bra $hopper_done;\n");
+
+        ptx.push_str("    @%p1 mbarrier.arrive.expect_tx.shared.b64 _, [mbar], 4096;\n");
+        ptx.push_str("    @%p1 cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [smem_a], [%rd1, {%r5, 0}], [mbar];\n");
+        ptx.push_str("    @%p1 cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [smem_b], [%rd2, {%r5, 0}], [mbar];\n");
+        ptx.push_str("$hopper_wait:\n");
+        ptx.push_str("    mbarrier.try_wait.parity.shared.b64 %p3, [mbar], %r6;\n");
+        ptx.push_str("    @!%p3 bra $hopper_wait;\n");
+        ptx.push_str("    xor.b32 %r6, %r6, 1;\n\n");
+
+        ptx.push_str("    mov.u64 %rd4, smem_a;\n");
+        ptx.push_str("    mov.u64 %rd5, smem_b;\n");
+        ptx.push_str("    wgmma.fence.sync.aligned;\n");
+        ptx.push_str(&format!(
+            "    wgmma.mma_async.sync.aligned.m64n64k16.f32.{0}.{0} {{%d0, %d1, %d2, %d3, %d4, %d5, %d6, %d7, %d8, %d9, %d10, %d11, %d12, %d13, %d14, %d15, %d16, %d17, %d18, %d19, %d20, %d21, %d22, %d23, %d24, %d25, %d26, %d27, %d28, %d29, %d30, %d31}}, %rd4, %rd5, 1, 1, 1, 0, 0;\n",
+            mma_ty
+        ));
+        ptx.push_str("    wgmma.commit_group.sync.aligned;\n");
+        ptx.push_str("    wgmma.wait_group.sync.aligned 0;\n");
+        ptx.push_str("    add.u32 %r5, %r5, 16;\n");
+        ptx.push_str("    bra $hopper_k_loop;\n\n");
+
+        ptx.push_str("$hopper_done:\n");
+        let acc_regs: Vec<String> = (0..32).map(|i| format!("%d{i}")).collect();
+        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
 }
 
 #[cfg(test)]
@@ -2409,6 +2495,21 @@ mod tests {
         };
         let ptx = PtxGenerator::new(86).emit_flash_attention_gqa("fa_gqa", &cfg, 8);
         assert!(ptx.contains("div.u32 %r18, %r5, 4"));
+    }
+
+    #[test]
+    fn test_hopper_sm90_tma_wgmma_ptx() {
+        let cfg = GemmConfig {
+            use_tensor_cores: true,
+            a_dtype: DType::F16,
+            b_dtype: DType::F16,
+            ..GemmConfig::default()
+        };
+        let ptx = PtxGenerator::new(90).emit_hopper_wgmma_gemm("hopper_gemm", &cfg);
+        assert!(ptx.contains(".target sm_90a"));
+        assert!(ptx.contains("cp.async.bulk.tensor.2d.shared::cluster.global.tile"));
+        assert!(ptx.contains("mbarrier.init.shared.b64"));
+        assert!(ptx.contains("wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16"));
     }
 
     #[test]
