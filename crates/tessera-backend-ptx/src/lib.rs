@@ -1,3 +1,8 @@
+pub mod lint;
+pub mod validate;
+
+pub use validate::{CompileError, GemmKernelKind, GemmPlan};
+
 use tessera_ir::{
     fusion::FusionEngine, Activation, DType, FlashAttentionConfig, GemmConfig, KernelModule,
     RMSNormConfig, SwiGLUConfig, TileOp,
@@ -12,6 +17,10 @@ impl PtxGenerator {
         Self { target_sm }
     }
 
+    pub fn target_sm(&self) -> u32 {
+        self.target_sm
+    }
+
     /// Lowers a module to PTX. Panics with a descriptive message if the module
     /// cannot be lowered; use [`PtxGenerator::try_compile`] to get a `Result`.
     pub fn compile(&self, module: &KernelModule) -> String {
@@ -21,25 +30,69 @@ impl PtxGenerator {
         }
     }
 
+    /// Lowers a module to PTX. Never panics: invalid targets, kernel names,
+    /// configs and unsupported dtype/SM combinations are returned as errors,
+    /// and the emitted PTX is statically verified before it is handed back.
     pub fn try_compile(&self, module: &KernelModule) -> Result<String, String> {
+        self.try_compile_typed(module).map_err(|e| e.to_string())
+    }
+
+    /// Like [`try_compile`](Self::try_compile) with a typed error.
+    pub fn try_compile_typed(&self, module: &KernelModule) -> Result<String, CompileError> {
+        self.try_compile_with_plan(module).map(|(ptx, _)| ptx)
+    }
+
+    /// Lowers a module and also returns the [`GemmPlan`] when the module is a
+    /// GEMM, so the caller launches with the geometry the kernel really has.
+    pub fn try_compile_with_plan(
+        &self,
+        module: &KernelModule,
+    ) -> Result<(String, Option<GemmPlan>), CompileError> {
+        validate::validate_target(self.target_sm)?;
+        validate::validate_kernel_name(&module.name)?;
+        let (ptx, plan) = self.lower_module(module)?;
+        Self::verify(&ptx)?;
+        Ok((ptx, plan))
+    }
+
+    /// Static verification of emitted PTX (see [`lint`]); an error here is an
+    /// emitter bug and is surfaced at compile time rather than at driver JIT.
+    fn verify(ptx: &str) -> Result<(), CompileError> {
+        let errs = lint::errors(ptx);
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(CompileError::Verification(
+                errs.iter().map(|e| e.to_string()).collect(),
+            ))
+        }
+    }
+
+    fn lower_module(
+        &self,
+        module: &KernelModule,
+    ) -> Result<(String, Option<GemmPlan>), CompileError> {
         let (optimized, _) = FusionEngine::optimize(module);
         if let Some(fa_cfg) = optimized.ops.iter().find_map(|op| match op {
             TileOp::FlashAttention(cfg) => Some(cfg),
             _ => None,
         }) {
-            return Ok(self.emit_flash_attention(&optimized.name, fa_cfg));
+            validate::validate_flash_attention(self.target_sm, fa_cfg, None, false)?;
+            return Ok((self.emit_flash_attention(&optimized.name, fa_cfg), None));
         }
         if let Some(cfg) = optimized.ops.iter().find_map(|op| match op {
             TileOp::RMSNorm(cfg) => Some(cfg),
             _ => None,
         }) {
-            return Ok(self.emit_rmsnorm(&optimized.name, cfg));
+            validate::validate_rmsnorm(cfg)?;
+            return Ok((self.emit_rmsnorm(&optimized.name, cfg), None));
         }
         if let Some(cfg) = optimized.ops.iter().find_map(|op| match op {
             TileOp::SwiGLU(cfg) => Some(cfg),
             _ => None,
         }) {
-            return Ok(self.emit_swiglu(&optimized.name, cfg));
+            validate::validate_swiglu(cfg)?;
+            return Ok((self.emit_swiglu(&optimized.name, cfg), None));
         }
         for op in &optimized.ops {
             if let TileOp::FusedHorizontal(group) = op {
@@ -48,28 +101,94 @@ impl PtxGenerator {
                         && cfg.b_dtype == DType::F32
                         && cfg.c_dtype == DType::F32;
                     if cfg.use_tensor_cores || !all_f32 {
-                        return Err(
+                        return Err(CompileError::Unsupported(
                             "horizontally fused GEMM groups are only implemented for FP32 \
                              CUDA-core GEMM; disable horizontal fusion for tensor-core or \
                              mixed-precision configs"
                                 .into(),
-                        );
+                        ));
                     }
-                    return Ok(self.emit_batched_tiled_gemm(&optimized.name, cfg));
+                    let plan = validate::plan_gemm(self.target_sm, cfg)?;
+                    return Ok((
+                        self.emit_batched_tiled_gemm(&optimized.name, cfg),
+                        Some(plan),
+                    ));
                 }
             }
         }
         let config = optimized.gemm_config.clone().ok_or_else(|| {
-            format!(
+            CompileError::Unsupported(format!(
                 "module '{}' contains no lowerable op (GEMM, RMSNorm, SwiGLU or FlashAttention)",
                 optimized.name
-            )
+            ))
         })?;
-        Ok(if config.use_tensor_cores {
+        let plan = validate::plan_gemm(self.target_sm, &config)?;
+        let ptx = if config.use_tensor_cores {
             self.emit_tensor_core_gemm(&optimized.name, &config)
         } else {
             self.emit_tiled_gemm(&optimized.name, &config)
-        })
+        };
+        Ok((ptx, Some(plan)))
+    }
+
+    /// Resolves the kernel (tile, threads, smem, launch grid helper) that
+    /// `config` lowers to on this target. Never panics.
+    pub fn plan_gemm(&self, config: &GemmConfig) -> Result<GemmPlan, CompileError> {
+        validate::plan_gemm(self.target_sm, config)
+    }
+
+    /// Checked version of [`emit_tensor_core_gemm`](Self::emit_tensor_core_gemm):
+    /// returns an error instead of panicking on unsupported dtype/SM pairs and
+    /// instead of silently re-tiling unsupported block shapes.
+    pub fn try_emit_tensor_core_gemm(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+    ) -> Result<(String, GemmPlan), CompileError> {
+        validate::validate_kernel_name(kernel_name)?;
+        if !config.use_tensor_cores {
+            return Err(CompileError::InvalidConfig(
+                "use_tensor_cores is false; call try_emit_tiled_gemm".into(),
+            ));
+        }
+        let plan = validate::plan_gemm(self.target_sm, config)?;
+        let ptx = self.emit_tensor_core_gemm(kernel_name, config);
+        Self::verify(&ptx)?;
+        Ok((ptx, plan))
+    }
+
+    /// Checked version of [`emit_tiled_gemm`](Self::emit_tiled_gemm).
+    pub fn try_emit_tiled_gemm(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+    ) -> Result<(String, GemmPlan), CompileError> {
+        validate::validate_kernel_name(kernel_name)?;
+        let plan = validate::plan_gemm(
+            self.target_sm,
+            &GemmConfig {
+                use_tensor_cores: false,
+                ..config.clone()
+            },
+        )?;
+        let ptx = self.emit_tiled_gemm(kernel_name, config);
+        Self::verify(&ptx)?;
+        Ok((ptx, plan))
+    }
+
+    /// Checked Tensor-Core FlashAttention-2 (`head_dim <= 64`, `sm_80+`, GQA
+    /// group size must divide `num_heads`).
+    pub fn try_emit_flash_attention_tc(
+        &self,
+        kernel_name: &str,
+        config: &FlashAttentionConfig,
+        num_kv_heads: usize,
+    ) -> Result<String, CompileError> {
+        validate::validate_kernel_name(kernel_name)?;
+        validate::validate_flash_attention(self.target_sm, config, Some(num_kv_heads), true)?;
+        let ptx = self.emit_flash_attention_tc(kernel_name, config, num_kv_heads);
+        Self::verify(&ptx)?;
+        Ok(ptx)
     }
 
     /// Fused epilogue activation applied in-register to every accumulator in `regs`.
@@ -475,13 +594,15 @@ impl PtxGenerator {
         has_residual: bool,
     ) -> String {
         let is_128 = config.block_m >= 128 && config.block_n >= 128;
+        let is_128x64 = config.block_m >= 128 && config.block_n == 64;
+        let is_64x128 = config.block_m == 64 && config.block_n >= 128;
         let is_bf16 = config.a_dtype == DType::BF16 || config.b_dtype == DType::BF16;
         let mma_ty = if is_bf16 { "bf16" } else { "f16" };
-        let bm: u32 = if is_128 { 128 } else { 64 };
-        let bn: u32 = if is_128 { 128 } else { 64 };
+        let bm: u32 = if is_128 || is_128x64 { 128 } else { 64 };
+        let bn: u32 = if is_128 || is_64x128 { 128 } else { 64 };
         let num_threads: u32 = if is_128 { 256 } else { 128 };
-        let warp_m_tiles: u32 = 2; // 2 * 16 = 32 rows per warp
-        let warp_n_tiles: u32 = if is_128 { 4 } else { 2 }; // 64 or 32 cols per warp
+        let warp_m_tiles: u32 = if is_128x64 { 4 } else { 2 }; // 64 or 32 rows per warp
+        let warp_n_tiles: u32 = if is_128 || is_64x128 { 4 } else { 2 }; // 64 or 32 cols per warp
         let n_halves: u32 = warp_n_tiles * 2; // m16n8k16 uses N=8 halves
 
         let stages: u32 = 3;
@@ -577,11 +698,14 @@ impl PtxGenerator {
         ptx.push_str("    shr.u32 %r11, %r10, 5;\n");
         ptx.push_str("    and.b32 %r12, %r10, 31;\n");
         ptx.push_str("    shr.u32 %r13, %r11, 1;\n");
-        ptx.push_str("    shl.b32 %r13, %r13, 5;\n");
+        ptx.push_str(&format!(
+            "    shl.b32 %r13, %r13, {};\n",
+            if is_128x64 { 6 } else { 5 }
+        ));
         ptx.push_str("    and.b32 %r14, %r11, 1;\n");
         ptx.push_str(&format!(
             "    mul.lo.u32 %r14, %r14, {};\n",
-            if is_128 { 64 } else { 32 }
+            if bn >= 128 { 64 } else { 32 }
         ));
 
         ptx.push_str("    mov.u32 %r16, smem;\n\n");
@@ -653,7 +777,7 @@ impl PtxGenerator {
             ));
         }
 
-        let b_row_shift = if is_128 { 8 } else { 7 };
+        let b_row_shift = if bn >= 128 { 8 } else { 7 };
         for wn in 0..warp_n_tiles {
             ptx.push_str(&format!("    add.u32 %r26, %r14, {};\n", wn * 16));
             ptx.push_str("    shr.u32 %r27, %r26, 3;\n");
@@ -873,8 +997,28 @@ impl PtxGenerator {
         }
     }
 
-    /// 2-stage BK=32 double-buffered multi-warp cp.async Tensor Core GEMM (`64x64x32` or `128x128x32`).
+    /// 2/3-stage BK=32 multi-warp cp.async Tensor Core GEMM (`64x64x32` 3-stage or `128x128x32` 2-stage).
     pub fn emit_multiwarp_async_gemm_bk32(&self, kernel_name: &str, config: &GemmConfig) -> String {
+        self.emit_multiwarp_async_gemm_bk32_impl(kernel_name, config, 1)
+    }
+
+    /// Split-K BK=32 multi-warp cp.async Tensor Core GEMM (`grid.z = split_k`, atomic `red.global.add.f32`
+    /// into a zero-initialized FP32 output buffer). Increases SM occupancy on medium/skinny shapes.
+    pub fn emit_splitk_multiwarp_gemm(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+        split_k: u32,
+    ) -> String {
+        self.emit_multiwarp_async_gemm_bk32_impl(kernel_name, config, split_k.max(1))
+    }
+
+    fn emit_multiwarp_async_gemm_bk32_impl(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+        split_k: u32,
+    ) -> String {
         let is_128 = config.block_m >= 128 && config.block_n >= 128;
         let is_bf16 = config.a_dtype == DType::BF16 || config.b_dtype == DType::BF16;
         let mma_ty = if is_bf16 { "bf16" } else { "f16" };
@@ -885,7 +1029,7 @@ impl PtxGenerator {
         let warp_n_tiles: u32 = if is_128 { 4 } else { 2 };
         let n_halves: u32 = warp_n_tiles * 2;
 
-        let stages: u32 = 2;
+        let stages: u32 = if is_128 { 2 } else { 3 };
         let a_stage_bytes = bm * 64; // bm * 32 f16s
         let b_stage_bytes = bn * 64; // 32 * bn f16s
         let stage_bytes = a_stage_bytes + b_stage_bytes;
@@ -959,18 +1103,33 @@ impl PtxGenerator {
         ptx.push_str("    and.b32 %r14, %r11, 1;\n");
         ptx.push_str(&format!(
             "    mul.lo.u32 %r14, %r14, {};\n",
-            if is_128 { 64 } else { 32 }
+            if bn >= 128 { 64 } else { 32 }
         ));
 
         ptx.push_str("    mov.u32 %r16, smem;\n");
-        ptx.push_str("    mov.u32 %r8, 0;\n");
-        ptx.push_str("    setp.ge.u32 %p1, %r8, %r3;\n");
+        let k_end_reg = if split_k > 1 { "%r38" } else { "%r3" };
+        if split_k > 1 {
+            ptx.push_str("    add.u32 %r8, %r3, 31;\n");
+            ptx.push_str("    shr.u32 %r8, %r8, 5;\n"); // k_tiles
+            ptx.push_str(&format!("    add.u32 %r8, %r8, {};\n", split_k - 1));
+            ptx.push_str(&format!("    div.u32 %r8, %r8, {};\n", split_k)); // tiles_per_slice
+            ptx.push_str("    shl.b32 %r8, %r8, 5;\n"); // slice_k
+            ptx.push_str("    mov.u32 %r18, %ctaid.z;\n");
+            ptx.push_str("    mul.lo.u32 %r19, %r18, %r8;\n"); // k_start
+            ptx.push_str("    add.u32 %r8, %r19, %r8;\n"); // k_start + slice_k
+            ptx.push_str("    min.u32 %r38, %r3, %r8;\n"); // k_end (keep %r3 = K for A stride!)
+            ptx.push_str("    mov.u32 %r8, %r19;\n"); // k = k_start
+            ptx.push_str("    add.u32 %r18, %r8, 32;\n"); // k_pref = k_start + 32
+        } else {
+            ptx.push_str("    mov.u32 %r8, 0;\n");
+            ptx.push_str("    mov.u32 %r18, 32;\n"); // k_pref = 32
+        }
+        ptx.push_str(&format!("    setp.ge.u32 %p1, %r8, {};\n", k_end_reg));
         ptx.push_str("    @%p1 bra $mw32_done;\n\n");
 
-        // Prologue: load stage 0 (k = 0..32)
+        // Prologue: load stage 0 (k = k_start..k_start+32)
         ptx.push_str("    mov.u32 %r17, 0;\n"); // stage_r = 0
         ptx.push_str("    mov.u32 %r19, 1;\n"); // stage_w = 1
-        ptx.push_str("    mov.u32 %r18, 32;\n"); // k_pref = 32
         Self::emit_mw32_cp_async_stage(
             &mut ptx,
             "%r8",
@@ -983,12 +1142,42 @@ impl PtxGenerator {
         );
         ptx.push_str("    cp.async.commit_group;\n\n");
 
+        if stages == 3 {
+            ptx.push_str(&format!("    setp.lt.u32 %p2, %r18, {};\n", k_end_reg));
+            ptx.push_str("    @!%p2 bra $mw32_skip_prol1;\n");
+            Self::emit_mw32_cp_async_stage(
+                &mut ptx,
+                "%r18",
+                "%r19",
+                bm,
+                bn,
+                num_threads,
+                a_stage_bytes,
+                stage_bytes,
+            );
+            ptx.push_str("    cp.async.commit_group;\n");
+            ptx.push_str("    add.u32 %r18, %r18, 32;\n");
+            ptx.push_str("    mov.u32 %r19, 2;\n");
+            ptx.push_str("$mw32_skip_prol1:\n\n");
+        }
+
         ptx.push_str("$mw32_loop:\n");
-        ptx.push_str("    cp.async.wait_group 0;\n");
+        if stages == 3 {
+            ptx.push_str("    add.u32 %r39, %r8, 32;\n");
+            ptx.push_str(&format!("    setp.lt.u32 %p4, %r39, {};\n", k_end_reg));
+            ptx.push_str("    @!%p4 bra $mw32_wait_all;\n");
+            ptx.push_str("    cp.async.wait_group 1;\n");
+            ptx.push_str("    bra $mw32_wait_done;\n");
+            ptx.push_str("$mw32_wait_all:\n");
+            ptx.push_str("    cp.async.wait_group 0;\n");
+            ptx.push_str("$mw32_wait_done:\n");
+        } else {
+            ptx.push_str("    cp.async.wait_group 0;\n");
+        }
         ptx.push_str("    bar.sync 0;\n");
 
         // Prefetch stage_w (k_pref) into the other buffer while we compute stage_r!
-        ptx.push_str("    setp.lt.u32 %p2, %r18, %r3;\n");
+        ptx.push_str(&format!("    setp.lt.u32 %p2, %r18, {};\n", k_end_reg));
         ptx.push_str("    @!%p2 bra $mw32_skip_pref;\n");
         Self::emit_mw32_cp_async_stage(
             &mut ptx,
@@ -1034,7 +1223,7 @@ impl PtxGenerator {
             ));
         }
 
-        let b_row_shift = if is_128 { 8 } else { 7 };
+        let b_row_shift = if bn >= 128 { 8 } else { 7 };
         let b_k16_bytes: u32 = 16 << b_row_shift;
         for wn in 0..warp_n_tiles {
             ptx.push_str(&format!("    add.u32 %r26, %r14, {};\n", wn * 16));
@@ -1081,14 +1270,25 @@ impl PtxGenerator {
         }
 
         ptx.push_str("    add.u32 %r8, %r8, 32;\n");
-        ptx.push_str("    xor.b32 %r17, %r17, 1;\n");
-        ptx.push_str("    xor.b32 %r19, %r19, 1;\n");
-        ptx.push_str("    setp.lt.u32 %p3, %r8, %r3;\n");
+        if stages == 3 {
+            ptx.push_str("    add.u32 %r17, %r17, 1;\n");
+            ptx.push_str("    setp.eq.u32 %p4, %r17, 3;\n");
+            ptx.push_str("    @%p4 mov.u32 %r17, 0;\n");
+            ptx.push_str("    add.u32 %r19, %r19, 1;\n");
+            ptx.push_str("    setp.eq.u32 %p4, %r19, 3;\n");
+            ptx.push_str("    @%p4 mov.u32 %r19, 0;\n");
+        } else {
+            ptx.push_str("    xor.b32 %r17, %r17, 1;\n");
+            ptx.push_str("    xor.b32 %r19, %r19, 1;\n");
+        }
+        ptx.push_str(&format!("    setp.lt.u32 %p3, %r8, {};\n", k_end_reg));
         ptx.push_str("    @%p3 bra $mw32_loop;\n\n");
 
         ptx.push_str("$mw32_done:\n");
-        let acc_regs: Vec<String> = (0..num_acc).map(|i| format!("%c{i}")).collect();
-        Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
+        if split_k <= 1 {
+            let acc_regs: Vec<String> = (0..num_acc).map(|i| format!("%c{i}")).collect();
+            Self::emit_activation(&mut ptx, &acc_regs, "%act_t", config.activation);
+        }
 
         ptx.push_str("    shr.u32 %r30, %r12, 2;\n");
         ptx.push_str("    and.b32 %r31, %r12, 3;\n");
@@ -1113,19 +1313,41 @@ impl PtxGenerator {
                 ptx.push_str("    mad.lo.u32 %r35, %r32, %r2, %r34;\n");
                 ptx.push_str("    mul.wide.u32 %rd18, %r35, 4;\n");
                 ptx.push_str("    add.u64 %rd18, %rd3, %rd18;\n");
-                ptx.push_str(&format!(
-                    "    @%p5 st.global.v2.f32 [%rd18], {{%c{}, %c{}}};\n",
-                    c_off,
-                    c_off + 1
-                ));
+                if split_k > 1 {
+                    ptx.push_str(&format!(
+                        "    @%p5 red.global.add.f32 [%rd18], %c{};\n",
+                        c_off
+                    ));
+                    ptx.push_str(&format!(
+                        "    @%p5 red.global.add.f32 [%rd18+4], %c{};\n",
+                        c_off + 1
+                    ));
+                } else {
+                    ptx.push_str(&format!(
+                        "    @%p5 st.global.v2.f32 [%rd18], {{%c{}, %c{}}};\n",
+                        c_off,
+                        c_off + 1
+                    ));
+                }
                 ptx.push_str("    mad.lo.u32 %r36, %r33, %r2, %r34;\n");
                 ptx.push_str("    mul.wide.u32 %rd19, %r36, 4;\n");
                 ptx.push_str("    add.u64 %rd19, %rd3, %rd19;\n");
-                ptx.push_str(&format!(
-                    "    @%p6 st.global.v2.f32 [%rd19], {{%c{}, %c{}}};\n",
-                    c_off + 2,
-                    c_off + 3
-                ));
+                if split_k > 1 {
+                    ptx.push_str(&format!(
+                        "    @%p6 red.global.add.f32 [%rd19], %c{};\n",
+                        c_off + 2
+                    ));
+                    ptx.push_str(&format!(
+                        "    @%p6 red.global.add.f32 [%rd19+4], %c{};\n",
+                        c_off + 3
+                    ));
+                } else {
+                    ptx.push_str(&format!(
+                        "    @%p6 st.global.v2.f32 [%rd19], {{%c{}, %c{}}};\n",
+                        c_off + 2,
+                        c_off + 3
+                    ));
+                }
             }
         }
 
@@ -1800,6 +2022,127 @@ impl PtxGenerator {
         ptx.push_str("    add.u64 %rd7, %rd3, %rd7;\n");
         ptx.push_str("    st.global.v2.f32 [%rd7], {%f0, %f1};\n");
         ptx.push_str("$gv2_exit:\n");
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    /// W4A16 (INT4 weight-only, group-wise FP16 scales, zero-point 8) decode GEMV.
+    /// `A` is `f16[M, K]`, `B_q` is `u32[K/8, N]` (8 packed 4-bit nibbles per u32 along K),
+    /// `scales` is `f16[K/group_size, N]`, `C` is `f32[M, N]`.
+    /// Requires `k % group_size == 0` and `group_size % 8 == 0` (e.g. `group_size = 128`).
+    /// Grid: `(ceil_div(n, 64), m, 1)`, Block: `(64, 1, 1)`.
+    pub fn emit_gemv_w4a16(&self, kernel_name: &str, group_size: usize) -> String {
+        let gs = group_size.max(8) as u32;
+        let mut ptx = String::with_capacity(4096);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_a,\n");
+        ptx.push_str("    .param .u64 param_bq,\n");
+        ptx.push_str("    .param .u64 param_scales,\n");
+        ptx.push_str("    .param .u64 param_c,\n");
+        ptx.push_str("    .param .u32 param_m,\n");
+        ptx.push_str("    .param .u32 param_n,\n");
+        ptx.push_str("    .param .u32 param_k\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 64, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .reg .pred %p<4>;\n");
+        ptx.push_str("    .reg .b16 %h<10>;\n");
+        ptx.push_str("    .reg .b32 %r<24>;\n");
+        ptx.push_str("    .reg .b64 %rd<16>;\n");
+        ptx.push_str("    .reg .f32 %f<28>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_a];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_bq];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_scales];\n");
+        ptx.push_str("    ld.param.u64 %rd4, [param_c];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_m];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_n];\n");
+        ptx.push_str("    ld.param.u32 %r3,  [param_k];\n\n");
+
+        ptx.push_str("    mov.u32 %r4, %ctaid.y;\n");
+        ptx.push_str("    mov.u32 %r5, %ctaid.x;\n");
+        ptx.push_str("    shl.b32 %r5, %r5, 6;\n");
+        ptx.push_str("    mov.u32 %r6, %tid.x;\n");
+        ptx.push_str("    add.u32 %r5, %r5, %r6;\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r4, %r1;\n");
+        ptx.push_str("    setp.ge.u32 %p2, %r5, %r2;\n");
+        ptx.push_str("    or.pred %p1, %p1, %p2;\n");
+        ptx.push_str("    @%p1 bra $w4_exit;\n\n");
+
+        ptx.push_str("    mul.lo.u32 %r7, %r4, %r3;\n");
+        ptx.push_str("    mul.wide.u32 %rd5, %r7, 2;\n");
+        ptx.push_str("    add.u64 %rd5, %rd1, %rd5;\n"); // A[row, 0]
+        ptx.push_str("    mul.wide.u32 %rd6, %r5, 4;\n");
+        ptx.push_str("    add.u64 %rd6, %rd2, %rd6;\n"); // B_q[0, col]
+        ptx.push_str("    mul.wide.u32 %rd7, %r5, 2;\n");
+        ptx.push_str("    add.u64 %rd7, %rd3, %rd7;\n"); // scales[0, col]
+        ptx.push_str("    mul.wide.u32 %rd8, %r2, 4;\n"); // stride_bq = N * 4 bytes
+        ptx.push_str("    mul.wide.u32 %rd9, %r2, 2;\n"); // stride_scales = N * 2 bytes
+
+        ptx.push_str("    mov.f32 %f0, 0f00000000;\n");
+        ptx.push_str("    mov.u32 %r8, 0;\n\n"); // k = 0
+
+        ptx.push_str("$w4_grp_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p3, %r8, %r3;\n");
+        ptx.push_str("    @%p3 bra $w4_done;\n");
+
+        ptx.push_str("    ld.global.nc.u16 %h8, [%rd7];\n");
+        ptx.push_str("    cvt.f32.f16 %f26, %h8;\n"); // scale
+        ptx.push_str("    add.u64 %rd7, %rd7, %rd9;\n");
+        ptx.push_str("    mov.f32 %f24, 0f00000000;\n");
+        ptx.push_str("    mov.f32 %f25, 0f00000000;\n");
+        ptx.push_str("    mov.u32 %r9, 0;\n");
+
+        ptx.push_str("$w4_k_loop:\n");
+        ptx.push_str(&format!("    setp.ge.u32 %p3, %r9, {};\n", gs));
+        ptx.push_str("    @%p3 bra $w4_grp_end;\n");
+
+        ptx.push_str("    ld.global.nc.v4.u32 {%r12, %r13, %r14, %r15}, [%rd5];\n");
+        ptx.push_str("    ld.global.nc.u32 %r16, [%rd6];\n");
+        for i in 0..4u32 {
+            let r = 12 + i;
+            let h0 = i * 2;
+            let h1 = h0 + 1;
+            ptx.push_str(&format!("    mov.b32 {{%h{}, %h{}}}, %r{};\n", h0, h1, r));
+            ptx.push_str(&format!("    cvt.f32.f16 %f{}, %h{};\n", 1 + h0, h0));
+            ptx.push_str(&format!("    cvt.f32.f16 %f{}, %h{};\n", 1 + h1, h1));
+        }
+        for i in 0..8u32 {
+            let fa = 1 + i;
+            let acc = if (i & 1) == 0 { "%f24" } else { "%f25" };
+            if i == 0 {
+                ptx.push_str("    and.b32 %r17, %r16, 15;\n");
+            } else {
+                ptx.push_str(&format!("    shr.u32 %r17, %r16, {};\n", i * 4));
+                ptx.push_str("    and.b32 %r17, %r17, 15;\n");
+            }
+            ptx.push_str("    cvt.rn.f32.u32 %f20, %r17;\n");
+            ptx.push_str("    sub.f32 %f20, %f20, 0f41000000;\n"); // q - 8.0
+            ptx.push_str(&format!("    fma.rn.f32 {acc}, %f{fa}, %f20, {acc};\n"));
+        }
+
+        ptx.push_str("    add.u64 %rd5, %rd5, 16;\n");
+        ptx.push_str("    add.u64 %rd6, %rd6, %rd8;\n");
+        ptx.push_str("    add.u32 %r9, %r9, 8;\n");
+        ptx.push_str("    bra $w4_k_loop;\n\n");
+
+        ptx.push_str("$w4_grp_end:\n");
+        ptx.push_str("    add.f32 %f24, %f24, %f25;\n");
+        ptx.push_str("    fma.rn.f32 %f0, %f24, %f26, %f0;\n");
+        ptx.push_str(&format!("    add.u32 %r8, %r8, {};\n", gs));
+        ptx.push_str("    bra $w4_grp_loop;\n\n");
+
+        ptx.push_str("$w4_done:\n");
+        ptx.push_str("    mad.lo.u32 %r10, %r4, %r2, %r5;\n");
+        ptx.push_str("    mul.wide.u32 %rd10, %r10, 4;\n");
+        ptx.push_str("    add.u64 %rd10, %rd4, %rd10;\n");
+        ptx.push_str("    st.global.f32 [%rd10], %f0;\n");
+        ptx.push_str("$w4_exit:\n");
         ptx.push_str("    ret;\n");
         ptx.push_str("}\n");
         ptx
@@ -2736,6 +3079,606 @@ impl PtxGenerator {
             ));
         }
 
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    /// 4-warp Tensor-Core (`mma.sync.aligned.m16n8k16`) FlashAttention-2 sharing double-buffered K/V
+    /// tiles across 4 warps (`64x64` Q tile per CTA, 4x fewer global K/V loads than 1-warp).
+    /// Grid: `(ceil_div(seq_len, 64), batch * num_q_heads, 1)`, Block: `(128, 1, 1)`.
+    pub fn emit_flash_attention_tc_mw(
+        &self,
+        kernel_name: &str,
+        config: &FlashAttentionConfig,
+        num_kv_heads: usize,
+    ) -> String {
+        assert!(
+            self.target_sm >= 80,
+            "Multi-warp Tensor-Core FlashAttention-2 requires sm_80+, got sm_{}",
+            self.target_sm
+        );
+        let num_kv = num_kv_heads.max(1);
+        let group_size = (config.num_heads / num_kv).max(1) as u32;
+
+        let mut ptx = String::with_capacity(20480);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_q,\n");
+        ptx.push_str("    .param .u64 param_k,\n");
+        ptx.push_str("    .param .u64 param_v,\n");
+        ptx.push_str("    .param .u64 param_out,\n");
+        ptx.push_str("    .param .u32 param_seq_len,\n");
+        ptx.push_str("    .param .u32 param_head_dim\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 128, 1, 1\n");
+        ptx.push_str("{\n");
+        // smem_q: 0..8192 (64x64 f16), kv0: 8192..12288, kv1: 12288..16384
+        ptx.push_str("    .shared .align 16 .b8 smem[16384];\n\n");
+        ptx.push_str("    .reg .pred %p<12>;\n");
+        ptx.push_str("    .reg .b16 %h<10>;\n");
+        ptx.push_str("    .reg .b32 %a<4>;\n");
+        ptx.push_str("    .reg .b32 %b<4>;\n");
+        ptx.push_str("    .reg .f32 %s<8>;\n");
+        ptx.push_str("    .reg .f32 %o<32>;\n");
+        ptx.push_str("    .reg .f32 %f<28>;\n");
+        ptx.push_str("    .reg .b32 %r<56>;\n");
+        ptx.push_str("    .reg .b64 %rd<24>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_q];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_k];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_v];\n");
+        ptx.push_str("    ld.param.u64 %rd4, [param_out];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_seq_len];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_head_dim];\n\n");
+
+        ptx.push_str("    mov.u32 %r48, %tid.x;\n"); // tid = 0..127
+        ptx.push_str("    shr.u32 %r49, %r48, 5;\n"); // warp = 0..3
+        ptx.push_str("    and.b32 %r4, %r48, 31;\n"); // lane = 0..31
+        ptx.push_str("    mov.u32 %r50, %ctaid.x;\n");
+        ptx.push_str("    shl.b32 %r50, %r50, 6;\n"); // cta_q_base = ctaid.x * 64
+        ptx.push_str("    shl.b32 %r51, %r49, 4;\n"); // warp * 16
+        ptx.push_str("    add.u32 %r3, %r50, %r51;\n"); // warp q_row_base
+        ptx.push_str("    mov.u32 %r5, %ctaid.y;\n");
+
+        ptx.push_str("    mul.lo.u32 %r6, %r1, %r2;\n");
+        ptx.push_str("    mul.lo.u32 %r7, %r5, %r6;\n");
+        if group_size > 1 {
+            ptx.push_str(&format!("    div.u32 %r8, %r5, {};\n", group_size));
+            ptx.push_str("    mul.lo.u32 %r8, %r8, %r6;\n");
+        } else {
+            ptx.push_str("    mov.u32 %r8, %r7;\n");
+        }
+
+        ptx.push_str("    mov.u32 %r10, smem;\n");
+        ptx.push_str("    shl.b32 %r52, %r49, 11;\n"); // warp * 2048
+        ptx.push_str("    add.u32 %r52, %r10, %r52;\n"); // warp Q smem base
+        ptx.push_str("    shr.u32 %r11, %r4, 2;\n");
+        ptx.push_str("    and.b32 %r12, %r4, 3;\n");
+        ptx.push_str("    shl.b32 %r12, %r12, 1;\n");
+        ptx.push_str("    and.b32 %r13, %r4, 15;\n");
+        ptx.push_str("    shl.b32 %r13, %r13, 7;\n");
+        ptx.push_str("    shr.u32 %r14, %r4, 4;\n");
+        ptx.push_str("    shl.b32 %r14, %r14, 4;\n");
+        ptx.push_str("    add.u32 %r15, %r13, %r14;\n\n");
+
+        for i in 0..32 {
+            ptx.push_str(&format!("    mov.f32 %o{}, 0f00000000;\n", i));
+        }
+        ptx.push_str("    mov.f32 %f0, 0fFF800000;\n");
+        ptx.push_str("    mov.f32 %f1, 0fFF800000;\n");
+        ptx.push_str("    mov.f32 %f2, 0f00000000;\n");
+        ptx.push_str("    mov.f32 %f3, 0f00000000;\n");
+        ptx.push_str("    cvt.rn.f32.u32 %f4, %r2;\n");
+        ptx.push_str("    rsqrt.approx.f32 %f4, %f4;\n");
+        ptx.push_str("    mov.f32 %f5, 0f3FB8AA3B;\n\n");
+
+        // Each warp cooperatively loads its own 16x64 Q tile (4 chunks/lane) into smem_q[warp]
+        for it in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", it * 32));
+            ptx.push_str("    shr.u32 %r17, %r16, 3;\n");
+            ptx.push_str("    and.b32 %r18, %r16, 7;\n");
+            ptx.push_str("    shl.b32 %r19, %r17, 7;\n");
+            ptx.push_str("    shl.b32 %r20, %r18, 4;\n");
+            ptx.push_str("    add.u32 %r21, %r19, %r20;\n");
+            ptx.push_str("    add.u32 %r21, %r52, %r21;\n");
+            ptx.push_str("    add.u32 %r22, %r3, %r17;\n");
+            ptx.push_str("    shl.b32 %r23, %r18, 3;\n");
+            ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r7;\n");
+            ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
+            ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
+            ptx.push_str("    add.u64 %rd5, %rd1, %rd5;\n");
+            ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
+            ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
+            ptx.push_str("    and.pred %p1, %p1, %p2;\n");
+            ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
+            ptx.push_str("    cp.async.cg.shared.global [%r21], [%rd5], 16, %r25;\n");
+        }
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    cp.async.wait_group 0;\n");
+        ptx.push_str("    bar.sync 0;\n\n");
+
+        // Uniform loop bound across all 4 warps for safe bar.sync 0
+        if config.is_causal {
+            ptx.push_str("    add.u32 %r26, %r50, 64;\n");
+            ptx.push_str("    min.u32 %r27, %r1, %r26;\n");
+        } else {
+            ptx.push_str("    mov.u32 %r27, %r1;\n");
+        }
+        ptx.push_str("    mov.u32 %r28, 0;\n"); // j_base
+        ptx.push_str("    mov.u32 %r44, 0;\n"); // stage_r
+        ptx.push_str("    mov.u32 %r45, 1;\n"); // stage_w
+        ptx.push_str("    mov.u32 %r46, 0;\n"); // j_pref
+
+        // Precompute this thread's 1-chunk K/V load coords (128 threads x 16B = 2048B = 16x64 f16!)
+        ptx.push_str("    shr.u32 %r53, %r48, 3;\n"); // kv_row_off = tid / 8 (0..15)
+        ptx.push_str("    and.b32 %r54, %r48, 7;\n"); // kv_col_chunk = tid % 8 (0..7)
+        ptx.push_str("    shl.b32 %r19, %r53, 7;\n");
+        ptx.push_str("    shl.b32 %r20, %r54, 4;\n");
+        ptx.push_str("    add.u32 %r55, %r19, %r20;\n"); // kv smem chunk offset
+
+        // Prologue: prefetch first K/V tile into stage 0 (smem + 8192)
+        ptx.push_str("    setp.lt.u32 %p3, %r46, %r27;\n");
+        ptx.push_str("    @!%p3 bra $famw_done;\n");
+        ptx.push_str("    add.u32 %r29, %r10, 8192;\n");
+        ptx.push_str("    add.u32 %r29, %r29, %r55;\n");
+        ptx.push_str("    add.u32 %r30, %r29, 2048;\n");
+        ptx.push_str("    add.u32 %r22, %r46, %r53;\n");
+        ptx.push_str("    shl.b32 %r23, %r54, 3;\n");
+        ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r8;\n");
+        ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
+        ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
+        ptx.push_str("    add.u64 %rd6, %rd2, %rd5;\n");
+        ptx.push_str("    add.u64 %rd7, %rd3, %rd5;\n");
+        ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
+        ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
+        ptx.push_str("    and.pred %p1, %p1, %p2;\n");
+        ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
+        ptx.push_str("    cp.async.cg.shared.global [%r29], [%rd6], 16, %r25;\n");
+        ptx.push_str("    cp.async.cg.shared.global [%r30], [%rd7], 16, %r25;\n");
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    add.u32 %r46, %r46, 16;\n\n");
+
+        ptx.push_str("$famw_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p3, %r28, %r27;\n");
+        ptx.push_str("    @%p3 bra $famw_done;\n");
+
+        // Ensure previous iteration finished reading stage_w before overwriting it
+        ptx.push_str("    bar.sync 0;\n");
+        ptx.push_str("    setp.lt.u32 %p4, %r46, %r27;\n");
+        ptx.push_str("    @!%p4 bra $famw_skip_pref;\n");
+        ptx.push_str("    shl.b32 %r47, %r45, 12;\n");
+        ptx.push_str("    add.u32 %r47, %r47, 8192;\n");
+        ptx.push_str("    add.u32 %r47, %r10, %r47;\n");
+        ptx.push_str("    add.u32 %r29, %r47, %r55;\n");
+        ptx.push_str("    add.u32 %r30, %r29, 2048;\n");
+        ptx.push_str("    add.u32 %r22, %r46, %r53;\n");
+        ptx.push_str("    shl.b32 %r23, %r54, 3;\n");
+        ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r8;\n");
+        ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
+        ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
+        ptx.push_str("    add.u64 %rd6, %rd2, %rd5;\n");
+        ptx.push_str("    add.u64 %rd7, %rd3, %rd5;\n");
+        ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
+        ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
+        ptx.push_str("    and.pred %p1, %p1, %p2;\n");
+        ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
+        ptx.push_str("    cp.async.cg.shared.global [%r29], [%rd6], 16, %r25;\n");
+        ptx.push_str("    cp.async.cg.shared.global [%r30], [%rd7], 16, %r25;\n");
+        ptx.push_str("    cp.async.commit_group;\n");
+        ptx.push_str("    cp.async.wait_group 1;\n");
+        ptx.push_str("    add.u32 %r46, %r46, 16;\n");
+        ptx.push_str("    xor.b32 %r45, %r45, 1;\n");
+        ptx.push_str("    bra $famw_ready;\n");
+        ptx.push_str("$famw_skip_pref:\n");
+        ptx.push_str("    cp.async.wait_group 0;\n");
+        ptx.push_str("$famw_ready:\n");
+        ptx.push_str("    bar.sync 0;\n\n");
+
+        ptx.push_str("    shl.b32 %r47, %r44, 12;\n");
+        ptx.push_str("    add.u32 %r47, %r47, 8192;\n");
+        ptx.push_str("    add.u32 %r47, %r10, %r47;\n");
+
+        for i in 0..8 {
+            ptx.push_str(&format!("    mov.f32 %s{}, 0f00000000;\n", i));
+        }
+        for kc in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r31, %r15, {};\n", kc * 32));
+            ptx.push_str("    add.u32 %r32, %r52, %r31;\n");
+            ptx.push_str("    add.u32 %r33, %r47, %r31;\n");
+            ptx.push_str(
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%r32];\n",
+            );
+            ptx.push_str(
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%r33];\n",
+            );
+            ptx.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%s0, %s1, %s2, %s3}, {%a0, %a1, %a2, %a3}, {%b0, %b2}, {%s0, %s1, %s2, %s3};\n");
+            ptx.push_str("    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%s4, %s5, %s6, %s7}, {%a0, %a1, %a2, %a3}, {%b1, %b3}, {%s4, %s5, %s6, %s7};\n");
+        }
+
+        for i in 0..8 {
+            ptx.push_str(&format!("    mul.f32 %s{i}, %s{i}, %f4;\n"));
+        }
+        ptx.push_str("    add.u32 %r34, %r3, %r11;\n");
+        ptx.push_str("    add.u32 %r35, %r34, 8;\n");
+        ptx.push_str("    add.u32 %r36, %r28, %r12;\n");
+        ptx.push_str("    add.u32 %r37, %r36, 1;\n");
+        ptx.push_str("    add.u32 %r38, %r36, 8;\n");
+        ptx.push_str("    add.u32 %r39, %r36, 9;\n");
+
+        let mask_cases = [
+            (0, "%r34", "%r36"),
+            (1, "%r34", "%r37"),
+            (2, "%r35", "%r36"),
+            (3, "%r35", "%r37"),
+            (4, "%r34", "%r38"),
+            (5, "%r34", "%r39"),
+            (6, "%r35", "%r38"),
+            (7, "%r35", "%r39"),
+        ];
+        for (idx, rrow, rcol) in mask_cases {
+            ptx.push_str(&format!("    setp.ge.u32 %p5, {rcol}, %r1;\n"));
+            if config.is_causal {
+                ptx.push_str(&format!("    setp.gt.u32 %p6, {rcol}, {rrow};\n"));
+                ptx.push_str("    or.pred %p5, %p5, %p6;\n");
+            }
+            ptx.push_str(&format!("    @%p5 mov.f32 %s{idx}, 0fFF800000;\n"));
+        }
+
+        ptx.push_str("    max.f32 %f6, %s0, %s1;\n");
+        ptx.push_str("    max.f32 %f7, %s4, %s5;\n");
+        ptx.push_str("    max.f32 %f6, %f6, %f7;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f6, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f6, %f6, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f6, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f6, %f6, %f8;\n");
+
+        ptx.push_str("    max.f32 %f9, %s2, %s3;\n");
+        ptx.push_str("    max.f32 %f10, %s6, %s7;\n");
+        ptx.push_str("    max.f32 %f9, %f9, %f10;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f9, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f9, %f9, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f9, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    max.f32 %f9, %f9, %f8;\n");
+
+        ptx.push_str("    max.f32 %f11, %f0, %f6;\n");
+        ptx.push_str("    sub.f32 %f12, %f0, %f11;\n");
+        ptx.push_str("    mul.f32 %f12, %f12, %f5;\n");
+        ptx.push_str("    ex2.approx.f32 %f12, %f12;\n");
+        ptx.push_str("    setp.eq.f32 %p6, %f0, 0fFF800000;\n");
+        ptx.push_str("    @%p6 mov.f32 %f12, 0f00000000;\n");
+
+        ptx.push_str("    max.f32 %f13, %f1, %f9;\n");
+        ptx.push_str("    sub.f32 %f14, %f1, %f13;\n");
+        ptx.push_str("    mul.f32 %f14, %f14, %f5;\n");
+        ptx.push_str("    ex2.approx.f32 %f14, %f14;\n");
+        ptx.push_str("    setp.eq.f32 %p7, %f1, 0fFF800000;\n");
+        ptx.push_str("    @%p7 mov.f32 %f14, 0f00000000;\n");
+
+        for i in 0..8 {
+            let mreg = if i % 4 < 2 { "%f11" } else { "%f13" };
+            ptx.push_str(&format!("    setp.eq.f32 %p8, %s{}, 0fFF800000;\n", i));
+            ptx.push_str(&format!("    sub.f32 %f15, %s{}, {};\n", i, mreg));
+            ptx.push_str("    mul.f32 %f15, %f15, %f5;\n");
+            ptx.push_str("    ex2.approx.f32 %f15, %f15;\n");
+            ptx.push_str("    @%p8 mov.f32 %f15, 0f00000000;\n");
+            ptx.push_str(&format!("    mov.f32 %s{}, %f15;\n", i));
+        }
+
+        ptx.push_str("    add.f32 %f16, %s0, %s1;\n");
+        ptx.push_str("    add.f32 %f17, %s4, %s5;\n");
+        ptx.push_str("    add.f32 %f16, %f16, %f17;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f16, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f16, %f16, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f16, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f16, %f16, %f8;\n");
+
+        ptx.push_str("    add.f32 %f18, %s2, %s3;\n");
+        ptx.push_str("    add.f32 %f19, %s6, %s7;\n");
+        ptx.push_str("    add.f32 %f18, %f18, %f19;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f18, 1, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f18, %f18, %f8;\n");
+        ptx.push_str("    shfl.sync.bfly.b32 %f8, %f18, 2, 0x1f, 0xffffffff;\n");
+        ptx.push_str("    add.f32 %f18, %f18, %f8;\n");
+
+        ptx.push_str("    fma.rn.f32 %f2, %f2, %f12, %f16;\n");
+        ptx.push_str("    fma.rn.f32 %f3, %f3, %f14, %f18;\n");
+        ptx.push_str("    mov.f32 %f0, %f11;\n");
+        ptx.push_str("    mov.f32 %f1, %f13;\n");
+
+        for h_idx in 0..8u32 {
+            let base = h_idx * 4;
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f12;\n", base));
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f12;\n", base + 1));
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f14;\n", base + 2));
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f14;\n", base + 3));
+        }
+
+        for (ai, (lo, hi)) in [(0, (0, 1)), (1, (2, 3)), (2, (4, 5)), (3, (6, 7))] {
+            ptx.push_str(&format!("    cvt.rn.f16.f32 %h0, %s{};\n", lo));
+            ptx.push_str(&format!("    cvt.rn.f16.f32 %h1, %s{};\n", hi));
+            ptx.push_str(&format!("    mov.b32 %a{}, {{%h0, %h1}};\n", ai));
+        }
+
+        for dc in 0..4u32 {
+            ptx.push_str(&format!("    add.u32 %r40, %r15, {};\n", 2048 + dc * 32));
+            ptx.push_str("    add.u32 %r40, %r47, %r40;\n");
+            ptx.push_str("    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%r40];\n");
+            let o0 = (dc * 2) * 4;
+            let o1 = (dc * 2 + 1) * 4;
+            ptx.push_str(&format!(
+                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%o{}, %o{}, %o{}, %o{}}}, {{%a0, %a1, %a2, %a3}}, {{%b0, %b1}}, {{%o{}, %o{}, %o{}, %o{}}};\n",
+                o0, o0 + 1, o0 + 2, o0 + 3, o0, o0 + 1, o0 + 2, o0 + 3
+            ));
+            ptx.push_str(&format!(
+                "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{%o{}, %o{}, %o{}, %o{}}}, {{%a0, %a1, %a2, %a3}}, {{%b2, %b3}}, {{%o{}, %o{}, %o{}, %o{}}};\n",
+                o1, o1 + 1, o1 + 2, o1 + 3, o1, o1 + 1, o1 + 2, o1 + 3
+            ));
+        }
+
+        ptx.push_str("    xor.b32 %r44, %r44, 1;\n");
+        ptx.push_str("    add.u32 %r28, %r28, 16;\n");
+        ptx.push_str("    bra $famw_loop;\n\n");
+
+        ptx.push_str("$famw_done:\n");
+        ptx.push_str("    div.rn.f32 %f20, 0f3F800000, %f2;\n");
+        ptx.push_str("    div.rn.f32 %f21, 0f3F800000, %f3;\n");
+        ptx.push_str("    add.u32 %r34, %r3, %r11;\n");
+        ptx.push_str("    add.u32 %r35, %r34, 8;\n");
+        ptx.push_str("    setp.lt.u32 %p9, %r34, %r1;\n");
+        ptx.push_str("    setp.lt.u32 %p10, %r35, %r1;\n");
+
+        for h_idx in 0..8u32 {
+            let base = h_idx * 4;
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f20;\n", base));
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f20;\n", base + 1));
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f21;\n", base + 2));
+            ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f21;\n", base + 3));
+
+            ptx.push_str(&format!("    add.u32 %r41, %r12, {};\n", h_idx * 8));
+            ptx.push_str("    setp.lt.u32 %p11, %r41, %r2;\n");
+            ptx.push_str("    and.pred %p1, %p9, %p11;\n");
+            ptx.push_str("    and.pred %p2, %p10, %p11;\n");
+
+            ptx.push_str("    mad.lo.u32 %r42, %r34, %r2, %r7;\n");
+            ptx.push_str("    add.u32 %r42, %r42, %r41;\n");
+            ptx.push_str("    mul.wide.u32 %rd10, %r42, 4;\n");
+            ptx.push_str("    add.u64 %rd10, %rd4, %rd10;\n");
+            ptx.push_str(&format!(
+                "    @%p1 st.global.v2.f32 [%rd10], {{%o{}, %o{}}};\n",
+                base,
+                base + 1
+            ));
+
+            ptx.push_str("    mad.lo.u32 %r43, %r35, %r2, %r7;\n");
+            ptx.push_str("    add.u32 %r43, %r43, %r41;\n");
+            ptx.push_str("    mul.wide.u32 %rd11, %r43, 4;\n");
+            ptx.push_str("    add.u64 %rd11, %rd4, %rd11;\n");
+            ptx.push_str(&format!(
+                "    @%p2 st.global.v2.f32 [%rd11], {{%o{}, %o{}}};\n",
+                base + 2,
+                base + 3
+            ));
+        }
+
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    /// Fused `ResidualAdd + RMSNorm`: updates `x[row, i] += res[row, i]` in place and writes
+    /// `out[row, i] = x[row, i] * rsqrt(mean(x^2) + eps) * w[i]`.
+    /// Grid: `(num_rows, 1, 1)`, Block: `(256, 1, 1)`.
+    pub fn emit_residual_rmsnorm(&self, kernel_name: &str, config: &RMSNormConfig) -> String {
+        let mut ptx = String::with_capacity(2048);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_x,\n");
+        ptx.push_str("    .param .u64 param_res,\n");
+        ptx.push_str("    .param .u64 param_w,\n");
+        ptx.push_str("    .param .u64 param_out,\n");
+        ptx.push_str("    .param .u32 param_hidden\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 256, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .shared .align 4 .f32 smem[8];\n");
+        ptx.push_str("    .reg .pred %p<4>;\n");
+        ptx.push_str("    .reg .b32 %r<12>;\n");
+        ptx.push_str("    .reg .b64 %rd<12>;\n");
+        ptx.push_str("    .reg .f32 %f<12>;\n\n");
+
+        ptx.push_str("    ld.param.u64 %rd1, [param_x];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_res];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_w];\n");
+        ptx.push_str("    ld.param.u64 %rd4, [param_out];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_hidden];\n\n");
+
+        ptx.push_str("    mov.u32 %r2, %ctaid.x;\n");
+        ptx.push_str("    mul.lo.u32 %r3, %r2, %r1;\n");
+        ptx.push_str("    mov.u32 %r4, %tid.x;\n");
+        ptx.push_str("    mov.f32 %f0, 0f00000000;\n");
+        ptx.push_str("    mov.u32 %r5, %r4;\n");
+
+        ptx.push_str("$rr_sum:\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r5, %r1;\n");
+        ptx.push_str("    @%p1 bra $rr_reduce;\n");
+        ptx.push_str("    add.u32 %r6, %r3, %r5;\n");
+        ptx.push_str("    mul.wide.u32 %rd5, %r6, 4;\n");
+        ptx.push_str("    add.u64 %rd6, %rd1, %rd5;\n");
+        ptx.push_str("    add.u64 %rd7, %rd2, %rd5;\n");
+        ptx.push_str("    ld.global.f32 %f1, [%rd6];\n");
+        ptx.push_str("    ld.global.f32 %f2, [%rd7];\n");
+        ptx.push_str("    add.f32 %f1, %f1, %f2;\n");
+        ptx.push_str("    st.global.f32 [%rd6], %f1;\n");
+        ptx.push_str("    fma.rn.f32 %f0, %f1, %f1, %f0;\n");
+        ptx.push_str("    add.u32 %r5, %r5, 256;\n");
+        ptx.push_str("    bra $rr_sum;\n\n");
+
+        ptx.push_str("$rr_reduce:\n");
+        for offset in [16, 8, 4, 2, 1] {
+            ptx.push_str(&format!(
+                "    shfl.sync.bfly.b32 %f3, %f0, {offset}, 0x1f, 0xffffffff;\n"
+            ));
+            ptx.push_str("    add.f32 %f0, %f0, %f3;\n");
+        }
+        ptx.push_str("    shr.u32 %r7, %r4, 5;\n");
+        ptx.push_str("    and.b32 %r8, %r4, 31;\n");
+        ptx.push_str("    setp.eq.u32 %p2, %r8, 0;\n");
+        ptx.push_str("    mul.lo.u32 %r9, %r7, 4;\n");
+        ptx.push_str("    mov.u32 %r10, smem;\n");
+        ptx.push_str("    add.u32 %r9, %r9, %r10;\n");
+        ptx.push_str("    @%p2 st.shared.f32 [%r9], %f0;\n");
+        ptx.push_str("    bar.sync 0;\n");
+
+        ptx.push_str("    setp.eq.u32 %p3, %r4, 0;\n");
+        ptx.push_str("    @!%p3 bra $rr_wait;\n");
+        ptx.push_str("    mov.f32 %f4, 0f00000000;\n");
+        for w in 0..8 {
+            ptx.push_str(&format!("    ld.shared.f32 %f5, [smem+{}];\n", w * 4));
+            ptx.push_str("    add.f32 %f4, %f4, %f5;\n");
+        }
+        ptx.push_str("    cvt.rn.f32.u32 %f6, %r1;\n");
+        ptx.push_str("    div.rn.f32 %f4, %f4, %f6;\n");
+        ptx.push_str(&format!(
+            "    add.f32 %f4, %f4, 0f{:08X};\n",
+            config.eps.to_bits()
+        ));
+        ptx.push_str("    rsqrt.approx.f32 %f4, %f4;\n");
+        ptx.push_str("    st.shared.f32 [smem], %f4;\n");
+        ptx.push_str("$rr_wait:\n");
+        ptx.push_str("    bar.sync 0;\n");
+        ptx.push_str("    ld.shared.f32 %f7, [smem];\n\n");
+
+        ptx.push_str("    mov.u32 %r5, %r4;\n");
+        ptx.push_str("$rr_norm:\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r5, %r1;\n");
+        ptx.push_str("    @%p1 bra $rr_done;\n");
+        ptx.push_str("    add.u32 %r6, %r3, %r5;\n");
+        ptx.push_str("    mul.wide.u32 %rd5, %r6, 4;\n");
+        ptx.push_str("    mul.wide.u32 %rd8, %r5, 4;\n");
+        ptx.push_str("    add.u64 %rd6, %rd1, %rd5;\n");
+        ptx.push_str("    add.u64 %rd9, %rd3, %rd8;\n");
+        ptx.push_str("    add.u64 %rd10, %rd4, %rd5;\n");
+        ptx.push_str("    ld.global.f32 %f8, [%rd6];\n");
+        ptx.push_str("    ld.global.f32 %f9, [%rd9];\n");
+        ptx.push_str("    mul.f32 %f8, %f8, %f7;\n");
+        ptx.push_str("    mul.f32 %f8, %f8, %f9;\n");
+        ptx.push_str("    st.global.f32 [%rd10], %f8;\n");
+        ptx.push_str("    add.u32 %r5, %r5, 256;\n");
+        ptx.push_str("    bra $rr_norm;\n\n");
+
+        ptx.push_str("$rr_done:\n");
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    /// Cast FP32 buffer to FP16 buffer (`out[i] = f16(in[i])`), used after Split-K FP32 reduction.
+    /// Grid: `(ceil_div(n, 256), 1, 1)`, Block: `(256, 1, 1)`.
+    pub fn emit_cast_f32_to_f16(&self, kernel_name: &str) -> String {
+        let mut ptx = String::with_capacity(1024);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_in,\n");
+        ptx.push_str("    .param .u64 param_out,\n");
+        ptx.push_str("    .param .u32 param_n\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 256, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .reg .pred %p<2>;\n");
+        ptx.push_str("    .reg .b16 %h<2>;\n");
+        ptx.push_str("    .reg .b32 %r<5>;\n");
+        ptx.push_str("    .reg .b64 %rd<6>;\n");
+        ptx.push_str("    .reg .f32 %f<2>;\n\n");
+        ptx.push_str("    ld.param.u64 %rd1, [param_in];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_out];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_n];\n");
+        ptx.push_str("    mov.u32 %r2, %ctaid.x;\n");
+        ptx.push_str("    mov.u32 %r3, %tid.x;\n");
+        ptx.push_str("    mad.lo.u32 %r4, %r2, 256, %r3;\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r4, %r1;\n");
+        ptx.push_str("    @%p1 bra $c16_done;\n");
+        ptx.push_str("    mul.wide.u32 %rd3, %r4, 4;\n");
+        ptx.push_str("    add.u64 %rd4, %rd1, %rd3;\n");
+        ptx.push_str("    ld.global.f32 %f1, [%rd4];\n");
+        ptx.push_str("    cvt.rn.f16.f32 %h1, %f1;\n");
+        ptx.push_str("    mul.wide.u32 %rd3, %r4, 2;\n");
+        ptx.push_str("    add.u64 %rd5, %rd2, %rd3;\n");
+        ptx.push_str("    st.global.u16 [%rd5], %h1;\n");
+        ptx.push_str("$c16_done:\n");
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    /// In-place NeoX-style RoPE on FP32 `x[num_heads, head_dim]`.
+    /// Grid: `(num_heads, 1, 1)`, Block: `(128, 1, 1)`.
+    pub fn emit_rope_neox(&self, kernel_name: &str, theta: f32) -> String {
+        let log2_theta = theta.log2();
+        let mut ptx = String::with_capacity(2048);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_x,\n");
+        ptx.push_str("    .param .u32 param_head_dim,\n");
+        ptx.push_str("    .param .u32 param_pos\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 128, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .reg .pred %p<2>;\n");
+        ptx.push_str("    .reg .b32 %r<10>;\n");
+        ptx.push_str("    .reg .b64 %rd<6>;\n");
+        ptx.push_str("    .reg .f32 %f<14>;\n\n");
+        ptx.push_str("    ld.param.u64 %rd1, [param_x];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_head_dim];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_pos];\n");
+        ptx.push_str("    mov.u32 %r3, %ctaid.x;\n"); // head_idx
+        ptx.push_str("    shr.u32 %r4, %r1, 1;\n"); // half_dim
+        ptx.push_str("    mul.lo.u32 %r5, %r3, %r1;\n"); // head_base
+        ptx.push_str("    cvt.rn.f32.u32 %f1, %r1;\n"); // f_head_dim
+        ptx.push_str("    cvt.rn.f32.u32 %f2, %r2;\n"); // f_pos
+        ptx.push_str(&format!(
+            "    mov.f32 %f3, 0f{:08X};\n",
+            (-2.0f32 * log2_theta).to_bits()
+        ));
+        ptx.push_str("    div.rn.f32 %f3, %f3, %f1;\n"); // (-2 * log2(theta)) / head_dim
+        ptx.push_str("    mov.u32 %r6, %tid.x;\n");
+        ptx.push_str("$rope_loop:\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r6, %r4;\n");
+        ptx.push_str("    @%p1 bra $rope_done;\n");
+        ptx.push_str("    cvt.rn.f32.u32 %f4, %r6;\n");
+        ptx.push_str("    mul.f32 %f4, %f4, %f3;\n");
+        ptx.push_str("    ex2.approx.f32 %f5, %f4;\n");
+        ptx.push_str("    mul.f32 %f6, %f2, %f5;\n");
+        ptx.push_str("    cos.approx.f32 %f7, %f6;\n");
+        ptx.push_str("    sin.approx.f32 %f8, %f6;\n");
+        ptx.push_str("    add.u32 %r7, %r5, %r6;\n");
+        ptx.push_str("    add.u32 %r8, %r7, %r4;\n");
+        ptx.push_str("    mul.wide.u32 %rd2, %r7, 4;\n");
+        ptx.push_str("    mul.wide.u32 %rd3, %r8, 4;\n");
+        ptx.push_str("    add.u64 %rd4, %rd1, %rd2;\n");
+        ptx.push_str("    add.u64 %rd5, %rd1, %rd3;\n");
+        ptx.push_str("    ld.global.f32 %f9,  [%rd4];\n");
+        ptx.push_str("    ld.global.f32 %f10, [%rd5];\n");
+        ptx.push_str("    mul.f32 %f11, %f9, %f7;\n");
+        ptx.push_str("    mul.f32 %f12, %f10, %f8;\n");
+        ptx.push_str("    sub.f32 %f11, %f11, %f12;\n");
+        ptx.push_str("    mul.f32 %f12, %f10, %f7;\n");
+        ptx.push_str("    fma.rn.f32 %f12, %f9, %f8, %f12;\n");
+        ptx.push_str("    st.global.f32 [%rd4], %f11;\n");
+        ptx.push_str("    st.global.f32 [%rd5], %f12;\n");
+        ptx.push_str("    add.u32 %r6, %r6, 128;\n");
+        ptx.push_str("    bra $rope_loop;\n");
+        ptx.push_str("$rope_done:\n");
         ptx.push_str("    ret;\n");
         ptx.push_str("}\n");
         ptx
