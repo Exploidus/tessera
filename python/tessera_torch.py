@@ -172,7 +172,7 @@ def tessera_flash_attention(q, k, v, is_causal: bool = False):
 
     import torch
     batch_size, num_heads, seq_len, head_dim = q.shape
-    use_tc = q.dtype == torch.float16 and head_dim <= 64
+    use_tc = q.dtype == torch.float16 and head_dim <= 128
     q_c = q.contiguous() if use_tc else q.contiguous().float()
     k_c = k.contiguous() if use_tc else k.contiguous().float()
     v_c = v.contiguous() if use_tc else v.contiguous().float()
@@ -369,6 +369,75 @@ class TesseraCudaGraph:
         import torch
         s = stream or torch.cuda.current_stream()
         self._graph.launch(int(s.cuda_stream))
+
+
+class TesseraW4A16Linear:
+    """Drop-in replacement for `torch.nn.Linear` using packed INT4 weights + FP16 activations."""
+
+    @staticmethod
+    def from_linear(linear, group_size: int = 128):
+        import torch
+        import torch.nn as nn
+
+        class _W4A16Linear(nn.Module):
+            def __init__(self, in_f: int, out_f: int, bq, scales, bias, gs: int):
+                super().__init__()
+                self.in_features = in_f
+                self.out_features = out_f
+                self.group_size = gs
+                self.register_buffer("bq", bq)
+                self.register_buffer("scales", scales)
+                if bias is not None:
+                    self.register_buffer("bias", bias.detach().clone())
+                else:
+                    self.bias = None
+
+            def forward(self, x):
+                orig_shape = x.shape
+                orig_dtype = x.dtype
+                x2d = x.reshape(-1, self.in_features)
+                out = tessera_matmul_w4a16(x2d, self.bq, self.scales, group_size=self.group_size)
+                if self.bias is not None:
+                    out = out + self.bias.to(out.dtype)
+                if out.dtype != orig_dtype:
+                    out = out.to(orig_dtype)
+                return out.reshape(*orig_shape[:-1], self.out_features)
+
+        w_t = linear.weight.detach().t().half().contiguous()
+        bq, scales = pack_w4a16(w_t, group_size=group_size)
+        return _W4A16Linear(
+            linear.in_features,
+            linear.out_features,
+            bq,
+            scales,
+            linear.bias,
+            group_size,
+        )
+
+
+def optimize_model(model, group_size: int = 128, min_features: int = 512):
+    """
+    Recursively replaces eligible CUDA `nn.Linear` layers in `model` with W4A16
+    quantized Tessera layers (`TesseraW4A16Linear`), cutting VRAM ~3.5-4x and
+    accelerating decode GEMV.
+    """
+    import torch.nn as nn
+
+    if ts is None:
+        raise RuntimeError("Tessera native extension is not built or not in PYTHONPATH")
+
+    for name, child in list(model.named_children()):
+        if isinstance(child, nn.Linear):
+            if (
+                child.weight.is_cuda
+                and child.in_features >= min_features
+                and child.in_features % group_size == 0
+                and child.out_features % 8 == 0
+            ):
+                setattr(model, name, TesseraW4A16Linear.from_linear(child, group_size=group_size))
+        else:
+            optimize_model(child, group_size=group_size, min_features=min_features)
+    return model
 
 
 # Attempt automatic registration if PyTorch is loaded in environment
