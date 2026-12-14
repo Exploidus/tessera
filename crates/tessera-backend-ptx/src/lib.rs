@@ -3100,8 +3100,23 @@ impl PtxGenerator {
         );
         let num_kv = num_kv_heads.max(1);
         let group_size = (config.num_heads / num_kv).max(1) as u32;
+        let is_d128 = config.head_dim > 64;
+        assert!(
+            config.head_dim <= 128,
+            "Multi-warp Tensor-Core FlashAttention-2 supports head_dim <= 128, got {}",
+            config.head_dim
+        );
+        let smem_q_bytes: u32 = if is_d128 { 16384 } else { 8192 };
+        let kv_tile_bytes: u32 = if is_d128 { 4096 } else { 2048 };
+        let kv_stage_bytes: u32 = kv_tile_bytes * 2;
+        let total_smem: u32 = smem_q_bytes + kv_stage_bytes * 2;
+        let warp_q_shift: u32 = if is_d128 { 12 } else { 11 };
+        let row_shift: u32 = if is_d128 { 8 } else { 7 };
+        let stage_shift: u32 = if is_d128 { 13 } else { 12 };
+        let k_chunks: u32 = if is_d128 { 8 } else { 4 };
+        let num_o_regs: u32 = k_chunks * 8;
 
-        let mut ptx = String::with_capacity(20480);
+        let mut ptx = String::with_capacity(24576);
         ptx.push_str(".version 8.0\n");
         ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
         ptx.push_str(".address_size 64\n\n");
@@ -3116,14 +3131,16 @@ impl PtxGenerator {
         ptx.push_str(")\n");
         ptx.push_str(".maxntid 128, 1, 1\n");
         ptx.push_str("{\n");
-        // smem_q: 0..8192 (64x64 f16), kv0: 8192..12288, kv1: 12288..16384
-        ptx.push_str("    .shared .align 16 .b8 smem[16384];\n\n");
+        ptx.push_str(&format!(
+            "    .shared .align 16 .b8 smem[{}];\n\n",
+            total_smem
+        ));
         ptx.push_str("    .reg .pred %p<12>;\n");
         ptx.push_str("    .reg .b16 %h<10>;\n");
         ptx.push_str("    .reg .b32 %a<4>;\n");
         ptx.push_str("    .reg .b32 %b<4>;\n");
         ptx.push_str("    .reg .f32 %s<8>;\n");
-        ptx.push_str("    .reg .f32 %o<32>;\n");
+        ptx.push_str(&format!("    .reg .f32 %o<{}>;\n", num_o_regs));
         ptx.push_str("    .reg .f32 %f<28>;\n");
         ptx.push_str("    .reg .b32 %r<56>;\n");
         ptx.push_str("    .reg .b64 %rd<24>;\n\n");
@@ -3154,18 +3171,18 @@ impl PtxGenerator {
         }
 
         ptx.push_str("    mov.u32 %r10, smem;\n");
-        ptx.push_str("    shl.b32 %r52, %r49, 11;\n"); // warp * 2048
+        ptx.push_str(&format!("    shl.b32 %r52, %r49, {};\n", warp_q_shift));
         ptx.push_str("    add.u32 %r52, %r10, %r52;\n"); // warp Q smem base
         ptx.push_str("    shr.u32 %r11, %r4, 2;\n");
         ptx.push_str("    and.b32 %r12, %r4, 3;\n");
         ptx.push_str("    shl.b32 %r12, %r12, 1;\n");
         ptx.push_str("    and.b32 %r13, %r4, 15;\n");
-        ptx.push_str("    shl.b32 %r13, %r13, 7;\n");
+        ptx.push_str(&format!("    shl.b32 %r13, %r13, {};\n", row_shift));
         ptx.push_str("    shr.u32 %r14, %r4, 4;\n");
         ptx.push_str("    shl.b32 %r14, %r14, 4;\n");
         ptx.push_str("    add.u32 %r15, %r13, %r14;\n\n");
 
-        for i in 0..32 {
+        for i in 0..num_o_regs {
             ptx.push_str(&format!("    mov.f32 %o{}, 0f00000000;\n", i));
         }
         ptx.push_str("    mov.f32 %f0, 0fFF800000;\n");
@@ -3176,12 +3193,14 @@ impl PtxGenerator {
         ptx.push_str("    rsqrt.approx.f32 %f4, %f4;\n");
         ptx.push_str("    mov.f32 %f5, 0f3FB8AA3B;\n\n");
 
-        // Each warp cooperatively loads its own 16x64 Q tile (4 chunks/lane) into smem_q[warp]
-        for it in 0..4u32 {
+        // Each warp cooperatively loads its own 16xD Q tile into smem_q[warp]
+        let q_col_shift = if is_d128 { 4 } else { 3 };
+        let q_col_mask = if is_d128 { 15 } else { 7 };
+        for it in 0..k_chunks {
             ptx.push_str(&format!("    add.u32 %r16, %r4, {};\n", it * 32));
-            ptx.push_str("    shr.u32 %r17, %r16, 3;\n");
-            ptx.push_str("    and.b32 %r18, %r16, 7;\n");
-            ptx.push_str("    shl.b32 %r19, %r17, 7;\n");
+            ptx.push_str(&format!("    shr.u32 %r17, %r16, {};\n", q_col_shift));
+            ptx.push_str(&format!("    and.b32 %r18, %r16, {};\n", q_col_mask));
+            ptx.push_str(&format!("    shl.b32 %r19, %r17, {};\n", row_shift));
             ptx.push_str("    shl.b32 %r20, %r18, 4;\n");
             ptx.push_str("    add.u32 %r21, %r19, %r20;\n");
             ptx.push_str("    add.u32 %r21, %r52, %r21;\n");
@@ -3213,32 +3232,49 @@ impl PtxGenerator {
         ptx.push_str("    mov.u32 %r45, 1;\n"); // stage_w
         ptx.push_str("    mov.u32 %r46, 0;\n"); // j_pref
 
-        // Precompute this thread's 1-chunk K/V load coords (128 threads x 16B = 2048B = 16x64 f16!)
-        ptx.push_str("    shr.u32 %r53, %r48, 3;\n"); // kv_row_off = tid / 8 (0..15)
-        ptx.push_str("    and.b32 %r54, %r48, 7;\n"); // kv_col_chunk = tid % 8 (0..7)
-        ptx.push_str("    shl.b32 %r19, %r53, 7;\n");
+        // Precompute this thread's K/V load coords (1 chunk/thread for D<=64, 2 chunks/thread for D<=128)
+        let kv_col_shift = if is_d128 { 4 } else { 3 };
+        let kv_col_mask = if is_d128 { 15 } else { 7 };
+        let kv_iters: u32 = if is_d128 { 2 } else { 1 };
+        ptx.push_str(&format!("    shr.u32 %r53, %r48, {};\n", kv_col_shift));
+        ptx.push_str(&format!("    and.b32 %r54, %r48, {};\n", kv_col_mask));
+        ptx.push_str(&format!("    shl.b32 %r19, %r53, {};\n", row_shift));
         ptx.push_str("    shl.b32 %r20, %r54, 4;\n");
         ptx.push_str("    add.u32 %r55, %r19, %r20;\n"); // kv smem chunk offset
 
-        // Prologue: prefetch first K/V tile into stage 0 (smem + 8192)
+        let emit_kv_stage_loads = |ptx: &mut String, base_reg: &str, j_reg: &str| {
+            for kv_it in 0..kv_iters {
+                let row_delta = kv_it * 8;
+                let smem_delta = kv_it * 2048;
+                ptx.push_str(&format!("    add.u32 %r29, {}, %r55;\n", base_reg));
+                if smem_delta > 0 {
+                    ptx.push_str(&format!("    add.u32 %r29, %r29, {};\n", smem_delta));
+                }
+                ptx.push_str(&format!("    add.u32 %r30, %r29, {};\n", kv_tile_bytes));
+                ptx.push_str(&format!("    add.u32 %r22, {}, %r53;\n", j_reg));
+                if row_delta > 0 {
+                    ptx.push_str(&format!("    add.u32 %r22, %r22, {};\n", row_delta));
+                }
+                ptx.push_str("    shl.b32 %r23, %r54, 3;\n");
+                ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r8;\n");
+                ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
+                ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
+                ptx.push_str("    add.u64 %rd6, %rd2, %rd5;\n");
+                ptx.push_str("    add.u64 %rd7, %rd3, %rd5;\n");
+                ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
+                ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
+                ptx.push_str("    and.pred %p1, %p1, %p2;\n");
+                ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
+                ptx.push_str("    cp.async.cg.shared.global [%r29], [%rd6], 16, %r25;\n");
+                ptx.push_str("    cp.async.cg.shared.global [%r30], [%rd7], 16, %r25;\n");
+            }
+        };
+
+        // Prologue: prefetch first K/V tile into stage 0
         ptx.push_str("    setp.lt.u32 %p3, %r46, %r27;\n");
         ptx.push_str("    @!%p3 bra $famw_done;\n");
-        ptx.push_str("    add.u32 %r29, %r10, 8192;\n");
-        ptx.push_str("    add.u32 %r29, %r29, %r55;\n");
-        ptx.push_str("    add.u32 %r30, %r29, 2048;\n");
-        ptx.push_str("    add.u32 %r22, %r46, %r53;\n");
-        ptx.push_str("    shl.b32 %r23, %r54, 3;\n");
-        ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r8;\n");
-        ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
-        ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
-        ptx.push_str("    add.u64 %rd6, %rd2, %rd5;\n");
-        ptx.push_str("    add.u64 %rd7, %rd3, %rd5;\n");
-        ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
-        ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
-        ptx.push_str("    and.pred %p1, %p1, %p2;\n");
-        ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
-        ptx.push_str("    cp.async.cg.shared.global [%r29], [%rd6], 16, %r25;\n");
-        ptx.push_str("    cp.async.cg.shared.global [%r30], [%rd7], 16, %r25;\n");
+        ptx.push_str(&format!("    add.u32 %r47, %r10, {};\n", smem_q_bytes));
+        emit_kv_stage_loads(&mut ptx, "%r47", "%r46");
         ptx.push_str("    cp.async.commit_group;\n");
         ptx.push_str("    add.u32 %r46, %r46, 16;\n\n");
 
@@ -3250,24 +3286,10 @@ impl PtxGenerator {
         ptx.push_str("    bar.sync 0;\n");
         ptx.push_str("    setp.lt.u32 %p4, %r46, %r27;\n");
         ptx.push_str("    @!%p4 bra $famw_skip_pref;\n");
-        ptx.push_str("    shl.b32 %r47, %r45, 12;\n");
-        ptx.push_str("    add.u32 %r47, %r47, 8192;\n");
+        ptx.push_str(&format!("    shl.b32 %r47, %r45, {};\n", stage_shift));
+        ptx.push_str(&format!("    add.u32 %r47, %r47, {};\n", smem_q_bytes));
         ptx.push_str("    add.u32 %r47, %r10, %r47;\n");
-        ptx.push_str("    add.u32 %r29, %r47, %r55;\n");
-        ptx.push_str("    add.u32 %r30, %r29, 2048;\n");
-        ptx.push_str("    add.u32 %r22, %r46, %r53;\n");
-        ptx.push_str("    shl.b32 %r23, %r54, 3;\n");
-        ptx.push_str("    mad.lo.u32 %r24, %r22, %r2, %r8;\n");
-        ptx.push_str("    add.u32 %r24, %r24, %r23;\n");
-        ptx.push_str("    mul.wide.u32 %rd5, %r24, 2;\n");
-        ptx.push_str("    add.u64 %rd6, %rd2, %rd5;\n");
-        ptx.push_str("    add.u64 %rd7, %rd3, %rd5;\n");
-        ptx.push_str("    setp.lt.u32 %p1, %r22, %r1;\n");
-        ptx.push_str("    setp.lt.u32 %p2, %r23, %r2;\n");
-        ptx.push_str("    and.pred %p1, %p1, %p2;\n");
-        ptx.push_str("    selp.u32 %r25, 16, 0, %p1;\n");
-        ptx.push_str("    cp.async.cg.shared.global [%r29], [%rd6], 16, %r25;\n");
-        ptx.push_str("    cp.async.cg.shared.global [%r30], [%rd7], 16, %r25;\n");
+        emit_kv_stage_loads(&mut ptx, "%r47", "%r46");
         ptx.push_str("    cp.async.commit_group;\n");
         ptx.push_str("    cp.async.wait_group 1;\n");
         ptx.push_str("    add.u32 %r46, %r46, 16;\n");
@@ -3278,14 +3300,14 @@ impl PtxGenerator {
         ptx.push_str("$famw_ready:\n");
         ptx.push_str("    bar.sync 0;\n\n");
 
-        ptx.push_str("    shl.b32 %r47, %r44, 12;\n");
-        ptx.push_str("    add.u32 %r47, %r47, 8192;\n");
+        ptx.push_str(&format!("    shl.b32 %r47, %r44, {};\n", stage_shift));
+        ptx.push_str(&format!("    add.u32 %r47, %r47, {};\n", smem_q_bytes));
         ptx.push_str("    add.u32 %r47, %r10, %r47;\n");
 
         for i in 0..8 {
             ptx.push_str(&format!("    mov.f32 %s{}, 0f00000000;\n", i));
         }
-        for kc in 0..4u32 {
+        for kc in 0..k_chunks {
             ptx.push_str(&format!("    add.u32 %r31, %r15, {};\n", kc * 32));
             ptx.push_str("    add.u32 %r32, %r52, %r31;\n");
             ptx.push_str("    add.u32 %r33, %r47, %r31;\n");
@@ -3389,7 +3411,7 @@ impl PtxGenerator {
         ptx.push_str("    mov.f32 %f0, %f11;\n");
         ptx.push_str("    mov.f32 %f1, %f13;\n");
 
-        for h_idx in 0..8u32 {
+        for h_idx in 0..(k_chunks * 2) {
             let base = h_idx * 4;
             ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f12;\n", base));
             ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f12;\n", base + 1));
@@ -3403,8 +3425,11 @@ impl PtxGenerator {
             ptx.push_str(&format!("    mov.b32 %a{}, {{%h0, %h1}};\n", ai));
         }
 
-        for dc in 0..4u32 {
-            ptx.push_str(&format!("    add.u32 %r40, %r15, {};\n", 2048 + dc * 32));
+        for dc in 0..k_chunks {
+            ptx.push_str(&format!(
+                "    add.u32 %r40, %r15, {};\n",
+                kv_tile_bytes + dc * 32
+            ));
             ptx.push_str("    add.u32 %r40, %r47, %r40;\n");
             ptx.push_str("    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0, %b1, %b2, %b3}, [%r40];\n");
             let o0 = (dc * 2) * 4;
@@ -3431,7 +3456,7 @@ impl PtxGenerator {
         ptx.push_str("    setp.lt.u32 %p9, %r34, %r1;\n");
         ptx.push_str("    setp.lt.u32 %p10, %r35, %r1;\n");
 
-        for h_idx in 0..8u32 {
+        for h_idx in 0..(k_chunks * 2) {
             let base = h_idx * 4;
             ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f20;\n", base));
             ptx.push_str(&format!("    mul.f32 %o{0}, %o{0}, %f20;\n", base + 1));

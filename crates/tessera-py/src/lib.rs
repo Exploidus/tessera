@@ -1176,7 +1176,7 @@ fn flash_attention_ptr(
     let rt = get_runtime()?;
     let target_sm = rt.gpu.ptx_target_sm();
     let causal = is_causal.unwrap_or(false);
-    let want_tc = use_tensor_cores.unwrap_or(false) && target_sm >= 80 && head_dim <= 64;
+    let want_tc = use_tensor_cores.unwrap_or(false) && target_sm >= 80 && head_dim <= 128;
 
     let config = FlashAttentionConfig {
         batch_size: batch_size as usize,
@@ -1193,12 +1193,17 @@ fn flash_attention_ptr(
         (u32, u32, u32),
         Box<dyn FnOnce() -> String>,
     ) = if want_tc {
-        if seq_len >= 64 {
+        if seq_len >= 64 || head_dim > 64 {
             let kname = "tessera_flash_attention_tc_mw_ptr";
             let key = KernelCacheKey::new(
                 "flash_attention_tc_mw",
                 "f16",
-                format!("h{}_causal_{}", num_heads, causal),
+                format!(
+                    "h{}_d{}_causal_{}",
+                    num_heads,
+                    if head_dim > 64 { 128 } else { 64 },
+                    causal
+                ),
                 target_sm,
             );
             (
