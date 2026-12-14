@@ -18,6 +18,8 @@ tessera-backend-ptx = { path = "../tessera-backend-ptx", version = "0.4.1" }
 tessera-backend-spirv = { path = "../tessera-backend-spirv", version = "0.4.1" }
 tessera-backend-metal = { path = "../tessera-backend-metal", version = "0.4.1" }
 tessera-runtime = { path = "../tessera-runtime", version = "0.4.1" }
+ash = "0.38"
+naga = { version = "31", features = ["glsl-in", "spv-out"] }
 
 [[bin]]
 name = "tessera"
@@ -30,10 +32,6 @@ path = "src/bin/eval_suite.rs"
 [[bin]]
 name = "wmma_bench"
 path = "src/bin/wmma_bench.rs"
-
-[dev-dependencies]
-ash = "0.38"
-naga = { version = "31", features = ["glsl-in", "spv-out"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 metal = "0.31"

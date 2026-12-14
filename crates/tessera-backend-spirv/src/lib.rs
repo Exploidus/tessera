@@ -1,7 +1,8 @@
 #![allow(clippy::all)]
 
 use tessera_ir::{
-    fusion::FusionEngine, Activation, DType, FlashAttentionConfig, GemmConfig, KernelModule, TileOp,
+    fusion::FusionEngine, Activation, DType, FlashAttentionConfig, GemmConfig, KernelModule,
+    RMSNormConfig, TileOp,
 };
 
 pub const SPIRV_MAGIC: u32 = 0x07230203;
@@ -313,6 +314,138 @@ impl SpirvGenerator {
         code.push_str("        if (d < dims.head_dim) out_buf[base + qi * dims.head_dim + d] = o_acc[e] / l_val;\n");
         code.push_str("    }\n");
         code.push_str("}\n");
+        code
+    }
+
+    pub fn emit_vulkan_rmsnorm(&self, _kernel_name: &str, config: &RMSNormConfig) -> String {
+        format!(
+            r#"#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX {{ float x[]; }};
+layout(set = 0, binding = 1) readonly buffer BufW {{ float w[]; }};
+layout(set = 0, binding = 2) buffer BufOut {{ float y[]; }};
+
+layout(push_constant) uniform Params {{
+    uint hidden;
+}} params;
+
+shared float s_sum[128];
+
+void main() {{
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x;
+    uint base = row * params.hidden;
+
+    float local_ss = 0.0;
+    for (uint i = tid; i < params.hidden; i += 128u) {{
+        float v = x[base + i];
+        local_ss += v * v;
+    }}
+    s_sum[tid] = local_ss;
+    barrier();
+
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {{
+        if (tid < stride) {{
+            s_sum[tid] += s_sum[tid + stride];
+        }}
+        barrier();
+    }}
+
+    float inv = inversesqrt(s_sum[0] / float(params.hidden) + {eps});
+    for (uint i = tid; i < params.hidden; i += 128u) {{
+        y[base + i] = x[base + i] * inv * w[i];
+    }}
+}}
+"#,
+            eps = config.eps
+        )
+    }
+
+    pub fn emit_vulkan_swiglu(&self, _kernel_name: &str) -> String {
+        r#"#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufGate { float g[]; };
+layout(set = 0, binding = 1) readonly buffer BufUp { float u[]; };
+layout(set = 0, binding = 2) buffer BufOut { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+} params;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < params.n) {
+        float v = g[i];
+        y[i] = (v / (1.0 + exp(-v))) * u[i];
+    }
+}
+"#
+        .to_string()
+    }
+
+    pub fn emit_vulkan_linear_bf16(
+        &self,
+        _kernel_name: &str,
+        has_bias: bool,
+        has_residual: bool,
+    ) -> String {
+        let mut code = String::from(
+            r#"#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer BufX { float x[]; };
+layout(set = 0, binding = 1) readonly buffer BufW { uint w_packed[]; };
+"#,
+        );
+        code.push_str("layout(set = 0, binding = 2) buffer BufY { float y[]; };\n");
+        code.push_str(
+            r#"layout(set = 0, binding = 3) readonly buffer BufBias { float b[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint k;
+} params;
+
+shared float s_acc[128];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= params.n) { return; }
+    uint tid = gl_LocalInvocationID.x;
+    uint k_pairs = params.k >> 1u;
+    uint row_base = row * k_pairs;
+
+    float acc = 0.0;
+    for (uint p = tid; p < k_pairs; p += 128u) {
+        uint packed = w_packed[row_base + p];
+        float w0 = uintBitsToFloat((packed & 0xFFFFu) << 16u);
+        float w1 = uintBitsToFloat(packed & 0xFFFF0000u);
+        uint x_idx = p * 2u;
+        acc += x[x_idx] * w0 + x[x_idx + 1u] * w1;
+    }
+    s_acc[tid] = acc;
+    barrier();
+
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_acc[tid] += s_acc[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float res = s_acc[0];
+"#,
+        );
+        if has_bias {
+            code.push_str("        res += b[row];\n");
+        }
+        if has_residual {
+            code.push_str("        res += y[row];\n");
+        }
+        code.push_str("        y[row] = res;\n    }\n}\n");
         code
     }
 

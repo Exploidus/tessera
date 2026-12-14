@@ -4,8 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 use tessera::backend_ptx::PtxGenerator;
+use tessera::backend_spirv::SpirvGenerator;
 use tessera::ir::{RMSNormConfig, SwiGLUConfig};
 use tessera::runtime::{GpuBuffer, GpuContext, KernelCache, KernelCacheKey};
+use tessera::vulkan::{VulkanBuffer, VulkanContext};
 use tessera::weights::SafetensorsFile;
 
 fn gpt2_byte_to_unicode() -> ([char; 256], HashMap<char, u8>) {
@@ -403,19 +405,414 @@ struct LayerWeights {
     down_w: GpuBuffer,
 }
 
+struct VkLayerWeights {
+    in_norm: VulkanBuffer,
+    post_norm: VulkanBuffer,
+    q_w: VulkanBuffer,
+    q_b: VulkanBuffer,
+    k_w: VulkanBuffer,
+    k_b: VulkanBuffer,
+    v_w: VulkanBuffer,
+    v_b: VulkanBuffer,
+    o_w: VulkanBuffer,
+    gate_w: VulkanBuffer,
+    up_w: VulkanBuffer,
+    down_w: VulkanBuffer,
+}
+
+fn parse_cli_args() -> (String, String) {
+    let mut backend = "cuda".to_string();
+    let mut prompt: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--backend" {
+            if let Some(b) = args.next() {
+                backend = b.to_lowercase();
+            }
+        } else if let Some(b) = arg.strip_prefix("--backend=") {
+            backend = b.to_lowercase();
+        } else if prompt.is_none() {
+            prompt = Some(arg);
+        }
+    }
+    (
+        backend,
+        prompt.unwrap_or_else(|| "What is 2 + 2? Answer briefly.".to_string()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gqa_attention_step(
+    q_host: &mut [f32],
+    k_host: &mut [f32],
+    v_host: &[f32],
+    kv_cache_k: &mut [Vec<f32>],
+    kv_cache_v: &mut [Vec<f32>],
+    attn_host: &mut [f32],
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    rope_theta: f32,
+) {
+    apply_rope_neox(q_host, num_q_heads, head_dim, pos, rope_theta);
+    apply_rope_neox(k_host, num_kv_heads, head_dim, pos, rope_theta);
+
+    for kv_h in 0..num_kv_heads {
+        kv_cache_k[kv_h].extend_from_slice(&k_host[kv_h * head_dim..(kv_h + 1) * head_dim]);
+        kv_cache_v[kv_h].extend_from_slice(&v_host[kv_h * head_dim..(kv_h + 1) * head_dim]);
+    }
+
+    let seq_len_cur = pos + 1;
+    let group_size = num_q_heads / num_kv_heads;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    for q_h in 0..num_q_heads {
+        let kv_h = q_h / group_size;
+        let q_vec = &q_host[q_h * head_dim..(q_h + 1) * head_dim];
+        let kc = &kv_cache_k[kv_h];
+        let vc = &kv_cache_v[kv_h];
+        let mut scores = Vec::with_capacity(seq_len_cur);
+        let mut max_s = f32::NEG_INFINITY;
+        for t in 0..seq_len_cur {
+            let k_vec = &kc[t * head_dim..(t + 1) * head_dim];
+            let dot: f32 = q_vec.iter().zip(k_vec).map(|(a, b)| a * b).sum();
+            let s = dot * scale;
+            max_s = max_s.max(s);
+            scores.push(s);
+        }
+        let mut sum_exp = 0.0f32;
+        for s in &mut scores {
+            *s = (*s - max_s).exp();
+            sum_exp += *s;
+        }
+        let out_slice = &mut attn_host[q_h * head_dim..(q_h + 1) * head_dim];
+        out_slice.fill(0.0);
+        for (t, &w) in scores.iter().enumerate() {
+            let prob = w / sum_exp;
+            let v_vec = &vc[t * head_dim..(t + 1) * head_dim];
+            for (o, &vv) in out_slice.iter_mut().zip(v_vec) {
+                *o += prob * vv;
+            }
+        }
+    }
+}
+
+fn run_vulkan(
+    tok: &BpeTokenizer,
+    st: &SafetensorsFile,
+    embed_bf16: &[u16],
+    prompt_arg: &str,
+    t_load: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vk = VulkanContext::init()?;
+    let hidden = 896usize;
+    let num_layers = 24usize;
+    let num_q_heads = 14usize;
+    let num_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let kv_dim = num_kv_heads * head_dim;
+    let ffn_dim = 4864usize;
+    let vocab_size = 151936usize;
+    let rms_eps = 1e-6f32;
+    let rope_theta = 1_000_000.0f32;
+
+    let d_embed_w = vk.alloc_buffer(embed_bf16.len() * 2)?;
+    d_embed_w.upload_u16(embed_bf16)?;
+
+    let final_norm = st.tensor_f32_vec("model.norm.weight")?;
+    let d_final_norm = vk.alloc_buffer(final_norm.len() * 4)?;
+    d_final_norm.upload_f32(&final_norm)?;
+
+    let upload_f32 = |name: &str| -> Result<VulkanBuffer, String> {
+        let v = st.tensor_f32_vec(name)?;
+        let buf = vk.alloc_buffer(v.len() * 4)?;
+        buf.upload_f32(&v)?;
+        Ok(buf)
+    };
+    let upload_bf16 = |name: &str| -> Result<VulkanBuffer, String> {
+        let v = st.tensor_bf16_bits(name)?;
+        let buf = vk.alloc_buffer(v.len() * 2)?;
+        buf.upload_u16(&v)?;
+        Ok(buf)
+    };
+
+    let mut layers = Vec::with_capacity(num_layers);
+    for l in 0..num_layers {
+        let p = format!("model.layers.{l}");
+        layers.push(VkLayerWeights {
+            in_norm: upload_f32(&format!("{p}.input_layernorm.weight"))?,
+            post_norm: upload_f32(&format!("{p}.post_attention_layernorm.weight"))?,
+            q_w: upload_bf16(&format!("{p}.self_attn.q_proj.weight"))?,
+            q_b: upload_f32(&format!("{p}.self_attn.q_proj.bias"))?,
+            k_w: upload_bf16(&format!("{p}.self_attn.k_proj.weight"))?,
+            k_b: upload_f32(&format!("{p}.self_attn.k_proj.bias"))?,
+            v_w: upload_bf16(&format!("{p}.self_attn.v_proj.weight"))?,
+            v_b: upload_f32(&format!("{p}.self_attn.v_proj.bias"))?,
+            o_w: upload_bf16(&format!("{p}.self_attn.o_proj.weight"))?,
+            gate_w: upload_bf16(&format!("{p}.mlp.gate_proj.weight"))?,
+            up_w: upload_bf16(&format!("{p}.mlp.up_proj.weight"))?,
+            down_w: upload_bf16(&format!("{p}.mlp.down_proj.weight"))?,
+        });
+    }
+    println!(
+        "Loaded 24 layers + 151,936 vocab onto Vulkan ({}) in {:.2?}",
+        vk.device_name,
+        t_load.elapsed()
+    );
+
+    let spv_gen = SpirvGenerator::new();
+    let k_rms = vk.compile_compute(
+        &spv_gen.emit_vulkan_rmsnorm(
+            "qwen_rms",
+            &RMSNormConfig {
+                num_rows: 1,
+                hidden_dim: hidden,
+                eps: rms_eps,
+            },
+        ),
+        3,
+        4,
+    )?;
+    let k_lin = vk.compile_compute(
+        &spv_gen.emit_vulkan_linear_bf16("qwen_lin", false, false),
+        4,
+        8,
+    )?;
+    let k_lin_bias = vk.compile_compute(
+        &spv_gen.emit_vulkan_linear_bf16("qwen_lin_bias", true, false),
+        4,
+        8,
+    )?;
+    let k_lin_res = vk.compile_compute(
+        &spv_gen.emit_vulkan_linear_bf16("qwen_lin_res", false, true),
+        4,
+        8,
+    )?;
+    let k_swiglu = vk.compile_compute(&spv_gen.emit_vulkan_swiglu("qwen_swiglu"), 3, 4)?;
+
+    let d_x = vk.alloc_buffer(hidden * 4)?;
+    let d_norm = vk.alloc_buffer(hidden * 4)?;
+    let d_q = vk.alloc_buffer(hidden * 4)?;
+    let d_k = vk.alloc_buffer(kv_dim * 4)?;
+    let d_v = vk.alloc_buffer(kv_dim * 4)?;
+    let d_attn = vk.alloc_buffer(hidden * 4)?;
+    let d_gate = vk.alloc_buffer(ffn_dim * 4)?;
+    let d_up = vk.alloc_buffer(ffn_dim * 4)?;
+    let d_swi = vk.alloc_buffer(ffn_dim * 4)?;
+    let d_logits = vk.alloc_buffer(vocab_size * 4)?;
+    let d_dummy_bias = vk.alloc_buffer(4)?;
+
+    let mut kv_cache_k = vec![vec![Vec::<f32>::new(); num_kv_heads]; num_layers];
+    let mut kv_cache_v = vec![vec![Vec::<f32>::new(); num_kv_heads]; num_layers];
+
+    let chat_prompt = format!(
+        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        prompt_arg
+    );
+    let prompt_ids = tok.encode(&chat_prompt);
+    let eos_id = 151645u32;
+    let eos2_id = 151643u32;
+
+    let mut q_host = vec![0.0f32; hidden];
+    let mut k_host = vec![0.0f32; kv_dim];
+    let mut v_host = vec![0.0f32; kv_dim];
+    let mut attn_host = vec![0.0f32; hidden];
+    let mut logits_host = vec![0.0f32; vocab_size];
+
+    let pc_hidden = (hidden as u32).to_ne_bytes();
+    let pc_ffn = (ffn_dim as u32).to_ne_bytes();
+    let pc_hh: [u8; 8] = [(hidden as u32).to_ne_bytes(), (hidden as u32).to_ne_bytes()]
+        .concat()
+        .try_into()
+        .unwrap();
+    let pc_kvh: [u8; 8] = [(kv_dim as u32).to_ne_bytes(), (hidden as u32).to_ne_bytes()]
+        .concat()
+        .try_into()
+        .unwrap();
+    let pc_fh: [u8; 8] = [
+        (ffn_dim as u32).to_ne_bytes(),
+        (hidden as u32).to_ne_bytes(),
+    ]
+    .concat()
+    .try_into()
+    .unwrap();
+    let pc_hf: [u8; 8] = [
+        (hidden as u32).to_ne_bytes(),
+        (ffn_dim as u32).to_ne_bytes(),
+    ]
+    .concat()
+    .try_into()
+    .unwrap();
+    let pc_vh: [u8; 8] = [
+        (vocab_size as u32).to_ne_bytes(),
+        (hidden as u32).to_ne_bytes(),
+    ]
+    .concat()
+    .try_into()
+    .unwrap();
+
+    let mut run_token = |token_id: u32, pos: usize, compute_logits: bool| -> Result<u32, String> {
+        let emb_off = token_id as usize * hidden;
+        let x_init: Vec<f32> = embed_bf16[emb_off..emb_off + hidden]
+            .iter()
+            .map(|&b| f32::from_bits((b as u32) << 16))
+            .collect();
+        d_x.upload_f32(&x_init)?;
+
+        for (l_idx, lw) in layers.iter().enumerate() {
+            vk.dispatch(&k_rms, &[&d_x, &lw.in_norm, &d_norm], &pc_hidden, (1, 1, 1))?;
+            vk.dispatch(
+                &k_lin_bias,
+                &[&d_norm, &lw.q_w, &d_q, &lw.q_b],
+                &pc_hh,
+                (hidden as u32, 1, 1),
+            )?;
+            vk.dispatch(
+                &k_lin_bias,
+                &[&d_norm, &lw.k_w, &d_k, &lw.k_b],
+                &pc_kvh,
+                (kv_dim as u32, 1, 1),
+            )?;
+            vk.dispatch(
+                &k_lin_bias,
+                &[&d_norm, &lw.v_w, &d_v, &lw.v_b],
+                &pc_kvh,
+                (kv_dim as u32, 1, 1),
+            )?;
+
+            d_q.download_f32(&mut q_host)?;
+            d_k.download_f32(&mut k_host)?;
+            d_v.download_f32(&mut v_host)?;
+
+            gqa_attention_step(
+                &mut q_host,
+                &mut k_host,
+                &v_host,
+                &mut kv_cache_k[l_idx],
+                &mut kv_cache_v[l_idx],
+                &mut attn_host,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                pos,
+                rope_theta,
+            );
+            d_attn.upload_f32(&attn_host)?;
+
+            vk.dispatch(
+                &k_lin_res,
+                &[&d_attn, &lw.o_w, &d_x, &d_dummy_bias],
+                &pc_hh,
+                (hidden as u32, 1, 1),
+            )?;
+            vk.dispatch(
+                &k_rms,
+                &[&d_x, &lw.post_norm, &d_norm],
+                &pc_hidden,
+                (1, 1, 1),
+            )?;
+            vk.dispatch(
+                &k_lin,
+                &[&d_norm, &lw.gate_w, &d_gate, &d_dummy_bias],
+                &pc_fh,
+                (ffn_dim as u32, 1, 1),
+            )?;
+            vk.dispatch(
+                &k_lin,
+                &[&d_norm, &lw.up_w, &d_up, &d_dummy_bias],
+                &pc_fh,
+                (ffn_dim as u32, 1, 1),
+            )?;
+            vk.dispatch(
+                &k_swiglu,
+                &[&d_gate, &d_up, &d_swi],
+                &pc_ffn,
+                ((ffn_dim as u32).div_ceil(128), 1, 1),
+            )?;
+            vk.dispatch(
+                &k_lin_res,
+                &[&d_swi, &lw.down_w, &d_x, &d_dummy_bias],
+                &pc_hf,
+                (hidden as u32, 1, 1),
+            )?;
+        }
+
+        if !compute_logits {
+            return Ok(0);
+        }
+
+        vk.dispatch(
+            &k_rms,
+            &[&d_x, &d_final_norm, &d_norm],
+            &pc_hidden,
+            (1, 1, 1),
+        )?;
+        vk.dispatch(
+            &k_lin,
+            &[&d_norm, &d_embed_w, &d_logits, &d_dummy_bias],
+            &pc_vh,
+            (vocab_size as u32, 1, 1),
+        )?;
+        d_logits.download_f32(&mut logits_host)?;
+        let next_id = logits_host
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(eos_id);
+        Ok(next_id)
+    };
+
+    println!("Prompt: {}", prompt_arg);
+    print!("Assistant: ");
+    let mut pos = 0usize;
+    let mut next_tok = 0u32;
+    for (idx, &tid) in prompt_ids.iter().enumerate() {
+        next_tok = run_token(tid, pos, idx + 1 == prompt_ids.len())?;
+        pos += 1;
+    }
+
+    let t_gen = Instant::now();
+    let mut gen_tokens = 0usize;
+    let max_new = 32usize;
+    while gen_tokens < max_new && next_tok != eos_id && next_tok != eos2_id {
+        let piece = tok.decode_token(next_tok);
+        print!("{}", piece);
+        gen_tokens += 1;
+        next_tok = run_token(next_tok, pos, true)?;
+        pos += 1;
+    }
+    println!();
+    let elapsed = t_gen.elapsed();
+    if gen_tokens > 0 {
+        println!(
+            "Generated {} tokens in {:.2?} ({:.2} tok/s)",
+            gen_tokens,
+            elapsed,
+            gen_tokens as f64 / elapsed.as_secs_f64()
+        );
+    }
+
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_dir = Path::new("models/Qwen2.5-0.5B-Instruct");
-    let prompt_arg = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "What is 2 + 2? Answer briefly.".to_string());
+    let (backend, prompt_arg) = parse_cli_args();
 
     println!(
-        "Loading Qwen2.5-0.5B-Instruct from {}...",
-        model_dir.display()
+        "Loading Qwen2.5-0.5B-Instruct from {} (backend={})...",
+        model_dir.display(),
+        backend
     );
     let t_load = Instant::now();
     let tok = BpeTokenizer::from_tokenizer_json(&model_dir.join("tokenizer.json"))?;
     let st = SafetensorsFile::open(model_dir.join("model.safetensors"))?;
+    let embed_bf16 = st.tensor_bf16_bits("model.embed_tokens.weight")?;
+
+    if backend == "vulkan" {
+        return run_vulkan(&tok, &st, &embed_bf16, &prompt_arg, t_load);
+    }
 
     let gpu = GpuContext::init()?;
     let sm = gpu.ptx_target_sm();
@@ -433,7 +830,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rms_eps = 1e-6f32;
     let rope_theta = 1_000_000.0f32;
 
-    let embed_bf16 = st.tensor_bf16_bits("model.embed_tokens.weight")?;
     let d_embed_w = gpu.alloc(embed_bf16.len() * 2)?;
     d_embed_w.upload(&embed_bf16)?;
 
