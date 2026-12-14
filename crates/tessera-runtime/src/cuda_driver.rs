@@ -12,6 +12,10 @@ pub type CUfunction = *mut c_void;
 pub type CUdeviceptr = u64;
 pub type CUstream = *mut c_void;
 pub type CUevent = *mut c_void;
+pub type CUgraph = *mut c_void;
+pub type CUgraphExec = *mut c_void;
+pub type CUgraphNode = *mut c_void;
+pub const CU_STREAM_CAPTURE_MODE_GLOBAL: u32 = 0;
 
 pub const CU_STREAM_DEFAULT: u32 = 0;
 pub const CU_STREAM_NON_BLOCKING: u32 = 1;
@@ -82,6 +86,12 @@ pub struct CudaDriver {
         unsafe extern "system" fn(dst: CUdeviceptr, src: *const c_void, bytes: usize) -> CUresult,
     pub cu_memcpy_dtoh:
         unsafe extern "system" fn(dst: *mut c_void, src: CUdeviceptr, bytes: usize) -> CUresult,
+    pub cu_memset_d32_async: unsafe extern "system" fn(
+        dstDevice: CUdeviceptr,
+        ui: u32,
+        N: usize,
+        hStream: CUstream,
+    ) -> CUresult,
     pub cu_memcpy_htod_async: unsafe extern "system" fn(
         dst: CUdeviceptr,
         src: *const c_void,
@@ -145,6 +155,21 @@ pub struct CudaDriver {
         ByteCount: usize,
         hStream: CUstream,
     ) -> CUresult,
+    pub cu_stream_begin_capture:
+        unsafe extern "system" fn(hStream: CUstream, mode: u32) -> CUresult,
+    pub cu_stream_end_capture:
+        unsafe extern "system" fn(hStream: CUstream, phGraph: *mut CUgraph) -> CUresult,
+    pub cu_graph_instantiate: unsafe extern "system" fn(
+        phGraphExec: *mut CUgraphExec,
+        hGraph: CUgraph,
+        phErrorNode: *mut CUgraphNode,
+        logBuffer: *mut u8,
+        bufferSize: usize,
+    ) -> CUresult,
+    pub cu_graph_launch:
+        unsafe extern "system" fn(hGraphExec: CUgraphExec, hStream: CUstream) -> CUresult,
+    pub cu_graph_exec_destroy: unsafe extern "system" fn(hGraphExec: CUgraphExec) -> CUresult,
+    pub cu_graph_destroy: unsafe extern "system" fn(hGraph: CUgraph) -> CUresult,
 }
 
 impl CudaDriver {
@@ -204,6 +229,7 @@ impl CudaDriver {
                 cu_mem_free: sym!("cuMemFree_v2"),
                 cu_memcpy_htod: sym!("cuMemcpyHtoD_v2"),
                 cu_memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
+                cu_memset_d32_async: sym!("cuMemsetD32Async"),
                 cu_memcpy_htod_async: sym!("cuMemcpyHtoDAsync_v2"),
                 cu_memcpy_dtoh_async: sym!("cuMemcpyDtoHAsync_v2"),
                 cu_launch_kernel: sym!("cuLaunchKernel"),
@@ -221,6 +247,12 @@ impl CudaDriver {
                 cu_ctx_disable_peer_access: sym!("cuCtxDisablePeerAccess"),
                 cu_memcpy_peer: sym!("cuMemcpyPeer"),
                 cu_memcpy_peer_async: sym!("cuMemcpyPeerAsync"),
+                cu_stream_begin_capture: sym!("cuStreamBeginCapture_v2"),
+                cu_stream_end_capture: sym!("cuStreamEndCapture"),
+                cu_graph_instantiate: sym!("cuGraphInstantiate_v2"),
+                cu_graph_launch: sym!("cuGraphLaunch"),
+                cu_graph_exec_destroy: sym!("cuGraphExecDestroy"),
+                cu_graph_destroy: sym!("cuGraphDestroy"),
             })
         }
     }

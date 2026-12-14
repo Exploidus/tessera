@@ -179,6 +179,46 @@ impl GpuStream {
         Ok(())
     }
 
+    pub fn begin_capture(&self) -> Result<(), String> {
+        unsafe {
+            let res = (self.driver.cu_stream_begin_capture)(
+                self.stream,
+                cuda_driver::CU_STREAM_CAPTURE_MODE_GLOBAL,
+            );
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuStreamBeginCapture failed with code: {}", res));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn end_capture(&self) -> Result<CudaGraphExec, String> {
+        let mut graph: cuda_driver::CUgraph = std::ptr::null_mut();
+        let mut exec: cuda_driver::CUgraphExec = std::ptr::null_mut();
+        let mut err_node: cuda_driver::CUgraphNode = std::ptr::null_mut();
+        unsafe {
+            let res = (self.driver.cu_stream_end_capture)(self.stream, &mut graph);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuStreamEndCapture failed with code: {}", res));
+            }
+            let res = (self.driver.cu_graph_instantiate)(
+                &mut exec,
+                graph,
+                &mut err_node,
+                std::ptr::null_mut(),
+                0,
+            );
+            let _ = (self.driver.cu_graph_destroy)(graph);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuGraphInstantiate failed with code: {}", res));
+            }
+        }
+        Ok(CudaGraphExec {
+            driver: Arc::clone(&self.driver),
+            exec,
+        })
+    }
+
     pub fn wait_event(&self, event: &GpuEvent) -> Result<(), String> {
         unsafe {
             let res = (self.driver.cu_stream_wait_event)(self.stream, event.event, 0);
@@ -271,6 +311,40 @@ impl Drop for GpuStream {
         unsafe {
             if !self.stream.is_null() {
                 let _ = (self.driver.cu_stream_destroy)(self.stream);
+            }
+        }
+    }
+}
+
+pub struct CudaGraphExec {
+    driver: Arc<CudaDriver>,
+    exec: cuda_driver::CUgraphExec,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    pub fn launch(&self, stream: &GpuStream) -> Result<(), String> {
+        self.launch_raw(stream.stream as u64)
+    }
+
+    pub fn launch_raw(&self, stream_ptr: u64) -> Result<(), String> {
+        unsafe {
+            let res = (self.driver.cu_graph_launch)(self.exec, stream_ptr as CUstream);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuGraphLaunch failed with code: {}", res));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.exec.is_null() {
+            unsafe {
+                let _ = (self.driver.cu_graph_exec_destroy)(self.exec);
             }
         }
     }
@@ -585,6 +659,62 @@ impl GpuContext {
     /// features only up to Hopper, so newer GPUs JIT forward from sm_90.
     pub fn ptx_target_sm(&self) -> u32 {
         self.sm_arch.min(90)
+    }
+
+    pub fn memset_d32_async(
+        &self,
+        ptr: u64,
+        val: u32,
+        count: usize,
+        stream_ptr: u64,
+    ) -> Result<(), String> {
+        unsafe {
+            let res = (self.driver.cu_memset_d32_async)(ptr, val, count, stream_ptr as CUstream);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuMemsetD32Async failed with code: {}", res));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn begin_capture_raw(&self, stream_ptr: u64) -> Result<(), String> {
+        unsafe {
+            let res = (self.driver.cu_stream_begin_capture)(
+                stream_ptr as CUstream,
+                cuda_driver::CU_STREAM_CAPTURE_MODE_GLOBAL,
+            );
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuStreamBeginCapture failed with code: {}", res));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn end_capture_raw(&self, stream_ptr: u64) -> Result<CudaGraphExec, String> {
+        let mut graph: cuda_driver::CUgraph = std::ptr::null_mut();
+        let mut exec: cuda_driver::CUgraphExec = std::ptr::null_mut();
+        let mut err_node: cuda_driver::CUgraphNode = std::ptr::null_mut();
+        unsafe {
+            let res = (self.driver.cu_stream_end_capture)(stream_ptr as CUstream, &mut graph);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuStreamEndCapture failed with code: {}", res));
+            }
+            let res = (self.driver.cu_graph_instantiate)(
+                &mut exec,
+                graph,
+                &mut err_node,
+                std::ptr::null_mut(),
+                0,
+            );
+            let _ = (self.driver.cu_graph_destroy)(graph);
+            if res != CUDA_SUCCESS {
+                return Err(format!("cuGraphInstantiate failed with code: {}", res));
+            }
+        }
+        Ok(CudaGraphExec {
+            driver: Arc::clone(&self.driver),
+            exec,
+        })
     }
 
     pub fn alloc(&self, bytes: usize) -> Result<GpuBuffer, String> {
