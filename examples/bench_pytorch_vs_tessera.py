@@ -133,6 +133,17 @@ def main():
         f"{tr_na} | {err_g:>10.5f}"
     )
 
+    bq, scales = tt.pack_w4a16(bd, group_size=128)
+    t_w4 = bench(lambda: tt.tessera_matmul_w4a16(ad, bq, scales, group_size=128))
+    w4_out = tt.tessera_matmul_w4a16(ad, bq, scales, group_size=128)
+    err_w4 = (w4_out - torch.matmul(ad, bd)).abs().max().item()
+    print(
+        f"{'W4A16 GEMV 1x4096x4096':<28} | "
+        f"{t_w4 * 1e6:>12.1f} us  | "
+        f"{t_gp * 1e6:>12.1f} us "
+        f"{tr_na} | {err_w4:>10.5f}"
+    )
+
     # 3. Causal FlashAttention-2 (FP16 Tensor Core & FP32)
     for seq_len in (128, 512):
         q16 = torch.randn(1, 8, seq_len, 64, device=dev, dtype=torch.float16) * 0.2
@@ -161,10 +172,69 @@ def main():
     t_fa_ts = bench(lambda: tt.tessera_flash_attention(q, k, v, is_causal=True))
     t_fa_pt = bench(lambda: F.scaled_dot_product_attention(q, k, v, is_causal=True))
     print(
-        f"{'Causal FA2 (1,8,128,64)':<28} | "
+        f"{'FP32 Causal FA2 (1,8,128,64)':<28} | "
         f"{t_fa_ts * 1e6:>12.1f} us  | "
         f"{t_fa_pt * 1e6:>12.1f} us "
         f"{tr_na} | {err_fa:>10.6f}"
+    )
+
+    # 4. Skinny GEMM (Split-K SM Occupancy: 128x4096x4096)
+    a_sk = torch.randn(128, 4096, device=dev, dtype=torch.float16) * 0.05
+    b_sk = torch.randn(4096, 4096, device=dev, dtype=torch.float16) * 0.05
+    err_sk = (tt.tessera_matmul(a_sk, b_sk) - torch.matmul(a_sk, b_sk)).abs().max().item()
+    t_sk_ts = bench(lambda: tt.tessera_matmul(a_sk, b_sk))
+    t_sk_pt = bench(lambda: torch.matmul(a_sk, b_sk))
+    flops_sk = 2.0 * 128 * 4096 * 4096
+    print(
+        f"{'Split-K GEMM 128x4096x4096':<28} | "
+        f"{flops_sk / t_sk_ts / 1e12:>6.2f} TF ({t_sk_ts*1e6:5.0f}us) | "
+        f"{flops_sk / t_sk_pt / 1e12:>6.2f} TF ({t_sk_pt*1e6:5.0f}us)"
+        f"{tr_na} | {err_sk:>10.5f}"
+    )
+
+    # 5. Fused Residual+RMSNorm + RoPE + QKV with CudaGraphExec vs PyTorch eager
+    hidden = 2048
+    x_ts = torch.randn(1, hidden, device=dev, dtype=torch.float32) * 0.1
+    res_ts = torch.randn(1, hidden, device=dev, dtype=torch.float32) * 0.1
+    w_rm = torch.ones(hidden, device=dev, dtype=torch.float32)
+    norm_out = torch.empty_like(x_ts)
+    qkv_w = torch.randn(hidden, 3 * hidden, device=dev, dtype=torch.float16) * 0.05
+    qkv_out = torch.empty((1, 3 * hidden), device=dev, dtype=torch.float32)
+    q_rope = torch.randn(16, 128, device=dev, dtype=torch.float32) * 0.1
+
+    def tessera_fused_step():
+        tt.tessera_residual_rmsnorm(x_ts, res_ts, w_rm, out=norm_out, eps=1e-5)
+        tt.tessera_matmul(norm_out.to(torch.float16), qkv_w, out=qkv_out)
+        tt.tessera_rope_neox(q_rope, pos=42, theta=1_000_000.0)
+
+    # Warmup once before CUDA Graph capture so JIT kernels are cached
+    tessera_fused_step()
+    torch.cuda.synchronize()
+    graph = tt.TesseraCudaGraph()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        graph.capture(tessera_fused_step, stream=s)
+    torch.cuda.synchronize()
+
+    def pytorch_eager_step():
+        x_sum = x_ts + res_ts
+        inv_rms = torch.rsqrt(x_sum.pow(2).mean(-1, keepdim=True) + 1e-5)
+        n_pt = x_sum * inv_rms * w_rm
+        _ = torch.matmul(n_pt.to(torch.float16), qkv_w)
+        half = q_rope.shape[-1] // 2
+        idx = torch.arange(half, device=dev, dtype=torch.float32)
+        freqs = 42.0 * (1_000_000.0 ** (-2.0 * idx / q_rope.shape[-1]))
+        c, sn = freqs.cos(), freqs.sin()
+        x0, x1 = q_rope[:, :half], q_rope[:, half:]
+        _ = torch.cat([x0 * c - x1 * sn, x1 * c + x0 * sn], dim=-1)
+
+    t_graph = bench(lambda: graph.launch(stream=s))
+    t_eager = bench(pytorch_eager_step)
+    print(
+        f"{'Fused+CudaGraph Layer Step':<28} | "
+        f"{t_graph * 1e6:>12.1f} us  | "
+        f"{t_eager * 1e6:>12.1f} us "
+        f"{tr_na} | {'N/A':>10}"
     )
     print(sep)
 

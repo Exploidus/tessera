@@ -117,6 +117,47 @@ def tessera_matmul(
     return result
 
 
+def pack_w4a16(w_f16, group_size: int = 128):
+    """Quantize and pack `w_f16` [K, N] into `(bq_int32[K//8, N], scales_f16[K//group_size, N])`."""
+    import torch
+
+    k, n = w_f16.shape
+    assert k % group_size == 0 and group_size % 8 == 0
+    w_grp = w_f16.float().view(k // group_size, group_size, n)
+    max_abs = w_grp.abs().amax(dim=1).clamp(min=1e-6)
+    scales = (max_abs / 7.0).half()
+    q = torch.clamp(torch.round(w_grp / scales.float().unsqueeze(1)) + 8.0, 0.0, 15.0).to(torch.int32)
+    q = q.view(k // 8, 8, n)
+    bq = torch.zeros((k // 8, n), device=w_f16.device, dtype=torch.int32)
+    for i in range(8):
+        bq |= q[:, i, :] << (4 * i)
+    return bq.contiguous(), scales.contiguous()
+
+
+def tessera_matmul_w4a16(a, bq, scales, group_size: int = 128):
+    """W4A16 (INT4 weight-only) decode GEMV: `a` [M, K] f16, `bq` [K//8, N] i32, `scales` [K//gs, N] f16."""
+    import torch
+
+    m, k = a.shape
+    _, n = bq.shape
+    a_c = a.contiguous()
+    if a_c.dtype != torch.float16:
+        a_c = a_c.half()
+    out = torch.empty((m, n), device=a.device, dtype=torch.float32)
+    ts.matmul_w4a16_ptr(
+        extract_cuda_ptr(a_c),
+        extract_cuda_ptr(bq),
+        extract_cuda_ptr(scales),
+        extract_cuda_ptr(out),
+        int(m),
+        int(n),
+        int(k),
+        group_size=int(group_size),
+        stream_ptr=_current_cuda_stream_ptr(a_c),
+    )
+    return out.half()
+
+
 def tessera_flash_attention(q, k, v, is_causal: bool = False):
     """
     Row-wise online-softmax attention on PyTorch CUDA tensors (B, H, S, D).
@@ -266,6 +307,68 @@ def register_torch_compiler():
     except Exception:
         pass
     return False
+
+
+def tessera_residual_rmsnorm(x, residual, weight, out=None, eps: float = 1e-5):
+    """Fused in-place `x += residual` + `RMSNorm(x) * weight` on FP32 CUDA tensors."""
+    import torch
+    x_c = x.contiguous()
+    res_c = residual.contiguous()
+    w_c = weight.contiguous()
+    orig_shape = x_c.shape
+    hidden = orig_shape[-1]
+    num_rows = x_c.numel() // hidden
+    result = out if out is not None else torch.empty_like(x_c)
+    ts.residual_rmsnorm_ptr(
+        extract_cuda_ptr(x_c),
+        extract_cuda_ptr(res_c),
+        extract_cuda_ptr(w_c),
+        extract_cuda_ptr(result),
+        int(num_rows),
+        int(hidden),
+        float(eps),
+        _current_cuda_stream_ptr(x_c),
+    )
+    return result
+
+
+def tessera_rope_neox(x, pos: int, theta: float = 10000.0):
+    """In-place NeoX-style RoPE on FP32 CUDA tensor `(num_heads, head_dim)`."""
+    x_c = x.contiguous()
+    head_dim = x_c.shape[-1]
+    num_heads = x_c.numel() // head_dim
+    ts.rope_neox_ptr(
+        extract_cuda_ptr(x_c),
+        int(num_heads),
+        int(head_dim),
+        int(pos),
+        float(theta),
+        _current_cuda_stream_ptr(x_c),
+    )
+    return x_c
+
+
+class TesseraCudaGraph:
+    """Wraps `tessera.CudaGraph` for zero-overhead CUDA Graph capture & replay on PyTorch streams."""
+
+    def __init__(self):
+        self._graph = ts.CudaGraph()
+
+    def capture(self, fn, stream=None):
+        import torch
+        s = stream or torch.cuda.current_stream()
+        sptr = int(s.cuda_stream)
+        self._graph.begin_capture(sptr)
+        try:
+            fn()
+        finally:
+            self._graph.end_capture(sptr)
+        return self
+
+    def launch(self, stream=None):
+        import torch
+        s = stream or torch.cuda.current_stream()
+        self._graph.launch(int(s.cuda_stream))
 
 
 # Attempt automatic registration if PyTorch is loaded in environment
