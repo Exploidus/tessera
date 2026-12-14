@@ -40,3 +40,13 @@ For non-power-of-two or prime dimensions (e.g., 17x35x99, 137x251x73):
 - Streams: Tessera manages non-blocking streams (`CU_STREAM_NON_BLOCKING`) for overlapping host-to-device transfers and kernel computation.
 - Events: `GpuEvent` records synchronization markers and provides microsecond-resolution hardware profiling via `cuEventElapsedTime`.
 - Multi-GPU: `MultiGpuTopology` enumerates physical accelerators and provides host-side reference collectives (`all_reduce_sum`, `broadcast`; no NCCL / P2P yet) for tensor-parallel partitions.
+
+## Kernel Contracts & Static Verification
+
+Every PTX kernel goes through three gates before it reaches the driver JIT (`PtxGenerator::try_compile*`, `try_emit_*`):
+
+1. **Validation** (`tessera-backend-ptx/src/validate.rs`): target range (`sm_50..=sm_90`), PTX-identifier kernel names (no PTX injection through a name), per-op config checks (FlashAttention GQA divisibility, Tensor-Core `head_dim <= 64`, RMSNorm `eps`, INT4 without activation, ...). Unsupported dtype/SM pairs are a typed `CompileError`, never a panic.
+2. **Planning** (`GemmPlan`): the single source of truth for what a `GemmConfig` really lowers to - effective tile, thread block, shared memory, `plan.grid(m, n)`, and `plan.check_problem(m, n, k)` for the kernel's real alignment preconditions (16-byte `cp.async`, `v2.f32` stores, un-predicated WMMA tiles). `block_m/block_n` are *requests*: the CUDA-core kernel is a fixed 16x16 tile, FP8/INT4 are 16x8, and tensor-core tiles are 64x64 / 128x128 (rectangular requests are rejected instead of silently re-tiled). Always derive the launch grid from the plan, never from the request.
+3. **Static verification** (`lint.rs`): every emitted module is checked for register-range overruns, undeclared registers/params/symbols, undefined or duplicate labels, missing `;`, static shared memory > 48 KiB, `.version` older than `.target` requires, instructions the target SM cannot run (`cp.async` < sm_80, `wgmma` without `sm_90a`, FP8 < sm_89, ...), and predicated `bar.sync`.
+
+`tests/lint_matrix.rs` runs every emitter across targets, dtypes, tiles and activations and asserts "typed error or lint-clean PTX, never a panic"; the `fuzz_ptx_ir_codegen` target asserts the same on arbitrary configs. A new emitter is not done until it passes that matrix.

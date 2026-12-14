@@ -1,7 +1,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use tessera_backend_metal::MetalGenerator;
-use tessera_backend_ptx::PtxGenerator;
+use tessera_backend_ptx::{lint, PtxGenerator};
 use tessera_backend_spirv::SpirvGenerator;
 use tessera_ir::{Activation, DType, FlashAttentionConfig, GemmConfig, KernelModule};
 
@@ -31,9 +31,14 @@ fuzz_target!(|data: &[u8]| {
         _ => Activation::Swish,
     };
     let is_128 = (data[3] & 1) != 0;
+    // Deliberately includes unsupported / rectangular tiles: they must come back
+    // as errors, never as a panic or a silently re-tiled kernel.
+    const TILES: [usize; 8] = [0, 1, 16, 24, 32, 64, 128, 256];
+    let bm = TILES[(data[3] >> 3) as usize % TILES.len()];
+    let bn = TILES[(data[3] >> 5) as usize % TILES.len()];
     let cfg = GemmConfig {
-        block_m: if is_128 { 128 } else { 64 },
-        block_n: if is_128 { 128 } else { 64 },
+        block_m: if data[3] & 0x80 != 0 { bm } else if is_128 { 128 } else { 64 },
+        block_n: if data[3] & 0x80 != 0 { bn } else if is_128 { 128 } else { 64 },
         block_k: 16,
         warp_m: 32,
         warp_n: if is_128 { 64 } else { 32 },
@@ -52,7 +57,14 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let ptx_gen = PtxGenerator::new(sm);
-    let _ = ptx_gen.try_compile(&KernelModule::with_gemm("fuzz_tc", cfg.clone()));
+    if let Ok((ptx, Some(plan))) =
+        ptx_gen.try_compile_with_plan(&KernelModule::with_gemm("fuzz_tc", cfg.clone()))
+    {
+        // Contract: accepted configs are statically valid and the plan matches the PTX.
+        assert!(lint::errors(&ptx).is_empty());
+        let (x, y, z) = plan.block_dim;
+        assert!(ptx.contains(&format!(".maxntid {x}, {y}, {z}")));
+    }
     let _ = ptx_gen.emit_gemv_decode("fuzz_gemv", &cfg);
     if sm >= 90 {
         let _ = ptx_gen.emit_hopper_wgmma_gemm("fuzz_wgmma", &cfg);
@@ -66,9 +78,7 @@ fuzz_target!(|data: &[u8]| {
         is_causal: (data[7] & 1) != 0,
     };
     let _ = ptx_gen.emit_flash_attention("fuzz_fa", &fa_cfg);
-    if sm >= 80 {
-        let _ = ptx_gen.emit_flash_attention_tc("fuzz_fa_tc", &fa_cfg, fa_cfg.num_heads);
-    }
+    let _ = ptx_gen.try_emit_flash_attention_tc("fuzz_fa_tc", &fa_cfg, data[5] as usize % 9);
 
     let _ = SpirvGenerator::new().emit_vulkan_compute_shader("fuzz_spv", &cfg);
     let _ = MetalGenerator::new().emit_metal_gemm("fuzz_mtl", &cfg);

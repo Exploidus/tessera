@@ -107,6 +107,36 @@ impl Autotuner {
                 },
                 GemmConfig {
                     block_m: 128,
+                    block_n: 64,
+                    block_k: 16,
+                    warp_m: 64,
+                    warp_n: 32,
+                    num_threads: 128,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 64,
+                    block_n: 128,
+                    block_k: 16,
+                    warp_m: 32,
+                    warp_n: 64,
+                    num_threads: 128,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 128,
                     block_n: 128,
                     block_k: 16,
                     warp_m: 32,
@@ -126,6 +156,36 @@ impl Autotuner {
                     block_k: 32,
                     warp_m: 32,
                     warp_n: 32,
+                    num_threads: 128,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 128,
+                    block_n: 64,
+                    block_k: 16,
+                    warp_m: 64,
+                    warp_n: 32,
+                    num_threads: 128,
+                    a_dtype: DType::F16,
+                    b_dtype: DType::F16,
+                    c_dtype: DType::F32,
+                    acc_dtype: DType::F32,
+                    use_swizzle: true,
+                    use_tensor_cores: true,
+                    activation: Activation::None,
+                },
+                GemmConfig {
+                    block_m: 64,
+                    block_n: 128,
+                    block_k: 16,
+                    warp_m: 32,
+                    warp_n: 64,
                     num_threads: 128,
                     a_dtype: DType::F16,
                     b_dtype: DType::F16,
@@ -193,6 +253,12 @@ impl Autotuner {
                 continue;
             }
             let kernel_name = format!("autotune_candidate_{}_{}x{}", idx, m, n);
+            // Launch geometry and shape preconditions come from the same plan the
+            // emitter obeys, so the grid can never disagree with the kernel's tile.
+            let plan = match ptx_gen.plan_gemm(&cfg) {
+                Ok(p) if p.check_problem(m, n, k).is_ok() => p,
+                _ => continue,
+            };
             let ptx = if cfg.use_tensor_cores {
                 if cfg.block_k >= 32 && gpu.ptx_target_sm() >= 80 {
                     ptx_gen.emit_multiwarp_async_gemm_bk32(&kernel_name, &cfg)
@@ -221,28 +287,9 @@ impl Autotuner {
             let d_b = gpu.alloc(b_bytes)?;
             let d_c = gpu.alloc(c_bytes)?;
 
-            let (grid, block) = if cfg.use_tensor_cores {
-                if cfg.block_m >= 128 && cfg.block_n >= 128 {
-                    (
-                        (((n as u32) + 127) / 128, ((m as u32) + 127) / 128, 1u32),
-                        (256u32, 1u32, 1u32),
-                    )
-                } else if cfg.block_m >= 64 && cfg.block_n >= 64 {
-                    (
-                        (((n as u32) + 63) / 64, ((m as u32) + 63) / 64, 1u32),
-                        (128u32, 1u32, 1u32),
-                    )
-                } else {
-                    (
-                        (((n as u32) + 15) / 16, ((m as u32) + 15) / 16, 1u32),
-                        (32u32, 1u32, 1u32),
-                    )
-                }
-            } else {
-                (
-                    (((n as u32) + 15) / 16, ((m as u32) + 15) / 16, 1u32),
-                    (16u32, 16u32, 1u32),
-                )
+            let (grid, block) = match plan.grid(m, n) {
+                Ok(g) => (g, plan.block_dim),
+                Err(_) => continue,
             };
 
             let mut p_a = d_a.dptr;
@@ -263,12 +310,17 @@ impl Autotuner {
 
             // Warm-up. A candidate whose launch or execution fails must never be
             // timed: a failed launch returns almost instantly and would "win".
-            let warm = unsafe { kernel.launch(grid, block, 0, &mut args) };
-            if warm.is_err() || gpu.sync().is_err() {
+            for _ in 0..5 {
+                let warm = unsafe { kernel.launch(grid, block, 0, &mut args) };
+                if warm.is_err() {
+                    continue;
+                }
+            }
+            if gpu.sync().is_err() {
                 continue;
             }
 
-            let iters = 10;
+            let iters = 40;
             let start = Instant::now();
             let mut failed = false;
             for _ in 0..iters {
