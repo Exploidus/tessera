@@ -420,8 +420,15 @@ struct VkLayerWeights {
     down_w: VulkanBuffer,
 }
 
-fn parse_cli_args() -> (String, String) {
+struct CliArgs {
+    backend: String,
+    serve: Option<String>,
+    prompt: String,
+}
+
+fn parse_cli_args() -> CliArgs {
     let mut backend = "cuda".to_string();
+    let mut serve: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -431,14 +438,167 @@ fn parse_cli_args() -> (String, String) {
             }
         } else if let Some(b) = arg.strip_prefix("--backend=") {
             backend = b.to_lowercase();
+        } else if arg == "--serve" {
+            let next = args.next();
+            if let Some(addr) = next {
+                if addr.starts_with("--") {
+                    serve = Some("127.0.0.1:8080".to_string());
+                    if let Some(b) = addr.strip_prefix("--backend=") {
+                        backend = b.to_lowercase();
+                    }
+                } else {
+                    serve = Some(addr);
+                }
+            } else {
+                serve = Some("127.0.0.1:8080".to_string());
+            }
+        } else if let Some(addr) = arg.strip_prefix("--serve=") {
+            serve = Some(addr.to_string());
         } else if prompt.is_none() {
             prompt = Some(arg);
         }
     }
-    (
+    CliArgs {
         backend,
-        prompt.unwrap_or_else(|| "What is 2 + 2? Answer briefly.".to_string()),
-    )
+        serve,
+        prompt: prompt.unwrap_or_else(|| "What is 2 + 2? Answer briefly.".to_string()),
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_last_json_string(body: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\"", key);
+    let idx = body.rfind(&pat)?;
+    let rest = &body[idx + pat.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after_colon[1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            return Some(out);
+        } else if c == '\\' {
+            match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                other => out.push(other),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn serve_http<F>(
+    addr: &str,
+    backend: &str,
+    mut infer_fn: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnMut(&str) -> Result<(String, usize, usize), String>,
+{
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind(addr)?;
+    println!(
+        "Tessera OpenAI-compatible server listening on http://{} (backend={})",
+        addr, backend
+    );
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+            continue;
+        }
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                break;
+            }
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+        let mut body_bytes = vec![0u8; content_len.min(1024 * 1024)];
+        if content_len > 0 {
+            let _ = reader.read_exact(&mut body_bytes);
+        }
+        let body = String::from_utf8_lossy(&body_bytes);
+
+        let (status, json) = if req_line.starts_with("GET /health") {
+            (
+                "200 OK",
+                format!(
+                    "{{\"status\":\"ok\",\"backend\":\"{}\",\"model\":\"Qwen2.5-0.5B-Instruct\"}}",
+                    backend
+                ),
+            )
+        } else if req_line.starts_with("POST /v1/chat/completions") {
+            let prompt = extract_last_json_string(&body, "content")
+                .or_else(|| extract_last_json_string(&body, "prompt"))
+                .unwrap_or_else(|| "Hello".to_string());
+            match infer_fn(&prompt) {
+                Ok((reply, p_toks, c_toks)) => (
+                    "200 OK",
+                    format!(
+                        "{{\"id\":\"chatcmpl-tessera\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-0.5B-Instruct\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                        json_escape(&reply),
+                        p_toks,
+                        c_toks,
+                        p_toks + c_toks
+                    ),
+                ),
+                Err(e) => (
+                    "500 Internal Server Error",
+                    format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                ),
+            }
+        } else {
+            (
+                "404 Not Found",
+                "{\"error\":\"Use GET /health or POST /v1/chat/completions\"}".to_string(),
+            )
+        };
+
+        let resp = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            json.len(),
+            json
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -652,6 +812,18 @@ fn run_vulkan(
     .unwrap();
 
     let mut run_token = |token_id: u32, pos: usize, compute_logits: bool| -> Result<u32, String> {
+        if pos == 0 {
+            for layer_k in &mut kv_cache_k {
+                for head in layer_k {
+                    head.clear();
+                }
+            }
+            for layer_v in &mut kv_cache_v {
+                for head in layer_v {
+                    head.clear();
+                }
+            }
+        }
         let emb_off = token_id as usize * hidden;
         let x_init: Vec<f32> = embed_bf16[emb_off..emb_off + hidden]
             .iter()
@@ -798,20 +970,20 @@ fn run_vulkan(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_dir = Path::new("models/Qwen2.5-0.5B-Instruct");
-    let (backend, prompt_arg) = parse_cli_args();
+    let cli = parse_cli_args();
 
     println!(
         "Loading Qwen2.5-0.5B-Instruct from {} (backend={})...",
         model_dir.display(),
-        backend
+        cli.backend
     );
     let t_load = Instant::now();
     let tok = BpeTokenizer::from_tokenizer_json(&model_dir.join("tokenizer.json"))?;
     let st = SafetensorsFile::open(model_dir.join("model.safetensors"))?;
     let embed_bf16 = st.tensor_bf16_bits("model.embed_tokens.weight")?;
 
-    if backend == "vulkan" {
-        return run_vulkan(&tok, &st, &embed_bf16, &prompt_arg, t_load);
+    if cli.backend == "vulkan" {
+        return run_vulkan(&tok, &st, &embed_bf16, &cli.prompt, t_load);
     }
 
     let gpu = GpuContext::init()?;
@@ -921,6 +1093,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
         },
     )?;
+    let k_rope = cache.get_or_compile(
+        &gpu,
+        KernelCacheKey::new("rope_neox", "f32", "1e6", sm),
+        "qwen_rope",
+        || ptx_gen.emit_rope_neox("qwen_rope", rope_theta),
+    )?;
 
     let d_x = gpu.alloc(hidden * 4)?;
     let d_norm = gpu.alloc(hidden * 4)?;
@@ -936,11 +1114,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut kv_cache_k = vec![vec![Vec::<f32>::new(); num_kv_heads]; num_layers];
     let mut kv_cache_v = vec![vec![Vec::<f32>::new(); num_kv_heads]; num_layers];
 
-    let chat_prompt = format!(
-        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-        prompt_arg
-    );
-    let prompt_ids = tok.encode(&chat_prompt);
     let eos_id = 151645u32; // <|im_end|>
     let eos2_id = 151643u32;
 
@@ -951,6 +1124,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut logits_host = vec![0.0f32; vocab_size];
 
     let mut run_token = |token_id: u32, pos: usize, compute_logits: bool| -> Result<u32, String> {
+        if pos == 0 {
+            for layer_k in &mut kv_cache_k {
+                for head in layer_k {
+                    head.clear();
+                }
+            }
+            for layer_v in &mut kv_cache_v {
+                for head in layer_v {
+                    head.clear();
+                }
+            }
+        }
         let emb_off = token_id as usize * hidden;
         let x_init: Vec<f32> = embed_bf16[emb_off..emb_off + hidden]
             .iter()
@@ -1036,14 +1221,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     stream.stream,
                     &mut v_args,
                 )?;
+                let mut hd_u = head_dim as u32;
+                let mut pos_u = pos as u32;
+                let mut rope_q_args: [*mut c_void; 3] = [
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut pos_u as *mut _ as *mut c_void,
+                ];
+                let mut rope_k_args: [*mut c_void; 3] = [
+                    &mut pk as *mut _ as *mut c_void,
+                    &mut hd_u as *mut _ as *mut c_void,
+                    &mut pos_u as *mut _ as *mut c_void,
+                ];
+                k_rope.launch_on_stream(
+                    (num_q_heads as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream.stream,
+                    &mut rope_q_args,
+                )?;
+                k_rope.launch_on_stream(
+                    (num_kv_heads as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream.stream,
+                    &mut rope_k_args,
+                )?;
             }
             stream.sync()?;
             d_q.download(&mut q_host)?;
             d_k.download(&mut k_host)?;
             d_v.download(&mut v_host)?;
-
-            apply_rope_neox(&mut q_host, num_q_heads, head_dim, pos, rope_theta);
-            apply_rope_neox(&mut k_host, num_kv_heads, head_dim, pos, rope_theta);
 
             for kv_h in 0..num_kv_heads {
                 kv_cache_k[l_idx][kv_h]
@@ -1226,7 +1434,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(next_id)
     };
 
-    println!("Prompt: {}", prompt_arg);
+    if let Some(addr) = cli.serve {
+        serve_http(&addr, "cuda", |user_prompt| {
+            let chat_prompt = format!(
+                "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+                user_prompt
+            );
+            let prompt_ids = tok.encode(&chat_prompt);
+            let mut pos = 0usize;
+            let mut next_tok = 0u32;
+            for (idx, &tid) in prompt_ids.iter().enumerate() {
+                next_tok = run_token(tid, pos, idx + 1 == prompt_ids.len())?;
+                pos += 1;
+            }
+            let mut reply = String::new();
+            let mut gen_tokens = 0usize;
+            let max_new = 128usize;
+            while gen_tokens < max_new && next_tok != eos_id && next_tok != eos2_id {
+                reply.push_str(&tok.decode_token(next_tok));
+                gen_tokens += 1;
+                next_tok = run_token(next_tok, pos, true)?;
+                pos += 1;
+            }
+            Ok((reply, prompt_ids.len(), gen_tokens))
+        })?;
+        return Ok(());
+    }
+
+    let chat_prompt = format!(
+        "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        cli.prompt
+    );
+    let prompt_ids = tok.encode(&chat_prompt);
+    println!("Prompt: {}", cli.prompt);
     print!("Assistant: ");
     let mut pos = 0usize;
     let mut next_tok = 0u32;
