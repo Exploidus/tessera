@@ -290,3 +290,51 @@ fn linter_catches_corruption_of_a_real_kernel() {
         .iter()
         .any(|i| i.message.contains("cp.async")));
 }
+
+#[test]
+fn bk32_and_splitk_reject_tiles_they_do_not_implement() {
+    let tc = |bm, bn, dt| GemmConfig {
+        use_tensor_cores: true,
+        block_m: bm,
+        block_n: bn,
+        block_k: 32,
+        a_dtype: dt,
+        b_dtype: dt,
+        ..GemmConfig::default()
+    };
+    let g = PtxGenerator::new(86);
+    for (bm, bn) in [(128, 64), (64, 128)] {
+        // The BK=16 emitter implements these tiles ...
+        assert!(g
+            .try_emit_tensor_core_gemm("k", &tc(bm, bn, DType::F16))
+            .is_ok());
+        // ... the BK=32 / split-K emitters do not, and must not pretend to.
+        assert!(matches!(
+            g.try_emit_multiwarp_gemm_bk32("k", &tc(bm, bn, DType::F16)),
+            Err(CompileError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            g.try_emit_splitk_multiwarp_gemm("k", &tc(bm, bn, DType::F16), 4),
+            Err(CompileError::InvalidConfig(_))
+        ));
+    }
+    for (bm, bn) in [(64, 64), (128, 128)] {
+        let cfg = tc(bm, bn, DType::BF16);
+        let (ptx, plan) = g.try_emit_multiwarp_gemm_bk32("k", &cfg).unwrap();
+        assert!(ptx.contains(&format!("mul.lo.u32 %r4, %r6, {};", plan.tile_m)));
+        assert!(ptx.contains(&format!(".maxntid {}, 1, 1", plan.block_dim.0)));
+        let (ptx, plan) = g.try_emit_splitk_multiwarp_gemm("k", &cfg, 4).unwrap();
+        assert!(ptx.contains(&format!("mul.lo.u32 %r4, %r6, {};", plan.tile_m)));
+        assert!(lint::errors(&ptx).is_empty());
+    }
+    assert!(g
+        .try_emit_splitk_multiwarp_gemm("k", &tc(64, 64, DType::F16), 0)
+        .is_err());
+    assert!(g
+        .try_emit_multiwarp_gemm_bk32("1bad", &tc(64, 64, DType::F16))
+        .is_err());
+    // Pre-Ampere has no multi-warp path at all.
+    assert!(PtxGenerator::new(75)
+        .try_emit_multiwarp_gemm_bk32("k", &tc(64, 64, DType::F16))
+        .is_err());
+}

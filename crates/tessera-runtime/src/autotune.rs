@@ -261,7 +261,10 @@ impl Autotuner {
             };
             let ptx = if cfg.use_tensor_cores {
                 if cfg.block_k >= 32 && gpu.ptx_target_sm() >= 80 {
-                    ptx_gen.emit_multiwarp_async_gemm_bk32(&kernel_name, &cfg)
+                    match ptx_gen.try_emit_multiwarp_gemm_bk32(&kernel_name, &cfg) {
+                        Ok((ptx, _)) => ptx,
+                        Err(_) => continue,
+                    }
                 } else {
                     ptx_gen.emit_tensor_core_gemm(&kernel_name, &cfg)
                 }

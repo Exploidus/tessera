@@ -176,6 +176,78 @@ impl PtxGenerator {
         Ok((ptx, plan))
     }
 
+    /// Plans a BK=32 / split-K multi-warp kernel. These emitters only implement
+    /// square 64x64 and 128x128 tiles; `plan_gemm` also accepts 128x64 / 64x128
+    /// (implemented by the BK=16 emitter), and launching those through a
+    /// BK=32 kernel would silently compute a 64-wide tile and leave rows or
+    /// columns of the output unwritten.
+    fn plan_bk32_multiwarp(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+        what: &str,
+    ) -> Result<GemmPlan, CompileError> {
+        validate::validate_kernel_name(kernel_name)?;
+        if !config.use_tensor_cores {
+            return Err(CompileError::InvalidConfig(format!(
+                "{what} is a tensor-core kernel; use_tensor_cores is false"
+            )));
+        }
+        let plan = validate::plan_gemm(self.target_sm, config)?;
+        if !matches!(
+            plan.kind,
+            GemmKernelKind::MultiWarp64 | GemmKernelKind::MultiWarp128
+        ) {
+            return Err(CompileError::Unsupported(format!(
+                "{what} needs the multi-warp tensor-core path (sm_80+, F16/BF16), got {:?}",
+                plan.kind
+            )));
+        }
+        if plan.tile_m != plan.tile_n {
+            return Err(CompileError::InvalidConfig(format!(
+                "{what} implements 64x64 and 128x128 tiles only; {}x{} would be silently \
+                 re-tiled and leave part of the output unwritten",
+                plan.tile_m, plan.tile_n
+            )));
+        }
+        Ok(plan)
+    }
+
+    /// Checked version of
+    /// [`emit_multiwarp_async_gemm_bk32`](Self::emit_multiwarp_async_gemm_bk32).
+    pub fn try_emit_multiwarp_gemm_bk32(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+    ) -> Result<(String, GemmPlan), CompileError> {
+        let plan = self.plan_bk32_multiwarp(kernel_name, config, "BK=32 GEMM")?;
+        let ptx = self.emit_multiwarp_async_gemm_bk32(kernel_name, config);
+        Self::verify(&ptx)?;
+        Ok((ptx, plan))
+    }
+
+    /// Checked version of
+    /// [`emit_splitk_multiwarp_gemm`](Self::emit_splitk_multiwarp_gemm). Launch
+    /// with `grid = (plan.grid(m, n).x, .y, split_k)` and a zero-initialised
+    /// FP32 output (the kernel accumulates with `red.global.add.f32`).
+    /// `split_k == 0` is an error instead of being silently treated as 1.
+    pub fn try_emit_splitk_multiwarp_gemm(
+        &self,
+        kernel_name: &str,
+        config: &GemmConfig,
+        split_k: u32,
+    ) -> Result<(String, GemmPlan), CompileError> {
+        if split_k == 0 || split_k > 65_535 {
+            return Err(CompileError::InvalidConfig(format!(
+                "split_k must be in 1..=65535 (grid.z), got {split_k}"
+            )));
+        }
+        let plan = self.plan_bk32_multiwarp(kernel_name, config, "split-K GEMM")?;
+        let ptx = self.emit_splitk_multiwarp_gemm(kernel_name, config, split_k);
+        Self::verify(&ptx)?;
+        Ok((ptx, plan))
+    }
+
     /// Checked Tensor-Core FlashAttention-2 (`head_dim <= 64`, `sm_80+`, GQA
     /// group size must divide `num_heads`).
     pub fn try_emit_flash_attention_tc(
