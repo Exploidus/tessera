@@ -1,5 +1,7 @@
+pub mod cost_model;
 pub mod fusion;
 pub mod layout;
+pub mod pass;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
