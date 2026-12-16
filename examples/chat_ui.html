@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tessera Offline Chat</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --border: #232e42;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --user-bg: #1d3557;
+      --bot-bg: #161f2e;
+      --ok: #22c55e;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 16px;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.err { background: var(--err); }
+    .controls { display: flex; align-items: center; gap: 8px; }
+    button.secondary {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button.secondary:hover { color: var(--text); border-color: #3b4b68; }
+    #chat {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-width: 860px;
+      width: 100%;
+      margin: 0 auto;
+    }
+    .empty {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      max-width: 440px;
+      line-height: 1.6;
+    }
+    .empty h2 { color: var(--text); font-size: 20px; margin-bottom: 8px; }
+    .msg {
+      padding: 12px 16px;
+      border-radius: 12px;
+      max-width: 82%;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 14.5px;
+    }
+    .msg.user {
+      align-self: flex-end;
+      background: var(--user-bg);
+      border: 1px solid #2b4a78;
+    }
+    .msg.bot {
+      align-self: flex-start;
+      background: var(--bot-bg);
+      border: 1px solid var(--border);
+    }
+    .meta {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    footer {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 14px 20px;
+    }
+    .input-wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+    }
+    textarea {
+      flex: 1;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 14px;
+      font-family: inherit;
+      font-size: 14.5px;
+      resize: none;
+      min-height: 44px;
+      max-height: 160px;
+      outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    button#send {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 11px 18px;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      height: 44px;
+    }
+    button#send:hover:not(:disabled) { background: var(--accent-hover); }
+    button#send:disabled { opacity: 0.5; cursor: not-allowed; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>Tessera Local AI</span>
+      <span class="badge"><span id="status-dot" class="dot"></span><span id="status-text">Checking...</span></span>
+    </div>
+    <div class="controls">
+      <button class="secondary" id="clear-btn">Clear</button>
+    </div>
+  </header>
+
+  <main id="chat">
+    <div class="empty" id="empty-state">
+      <h2>Offline Qwen2.5-0.5B Ready</h2>
+      <p>Running 100% locally on your GPU via Tessera. Zero cloud cost, zero API keys.</p>
+    </div>
+  </main>
+
+  <footer>
+    <div class="input-wrap">
+      <textarea id="prompt" rows="1" placeholder="Ask anything... (Enter to send, Shift+Enter for new line)"></textarea>
+      <button id="send">Send</button>
+    </div>
+  </footer>
+
+  <script>
+    const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8080" : "";
+    const chatEl = document.getElementById("chat");
+    const emptyEl = document.getElementById("empty-state");
+    const promptEl = document.getElementById("prompt");
+    const sendBtn = document.getElementById("send");
+    const clearBtn = document.getElementById("clear-btn");
+    const statusDot = document.getElementById("status-dot");
+    const statusText = document.getElementById("status-text");
+
+    async function checkHealth() {
+      try {
+        const res = await fetch(`${API_BASE}/health`);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        statusDot.className = "dot ok";
+        statusText.textContent = `${data.model || "Qwen2.5"} (${(data.backend || "cuda").toUpperCase()})`;
+      } catch {
+        statusDot.className = "dot err";
+        statusText.textContent = "Server offline";
+      }
+    }
+
+    function addMsg(role, text, metaText) {
+      if (emptyEl) emptyEl.style.display = "none";
+      const div = document.createElement("div");
+      div.className = `msg ${role}`;
+      div.textContent = text;
+      if (metaText) {
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.textContent = metaText;
+        div.appendChild(meta);
+      }
+      chatEl.appendChild(div);
+      chatEl.scrollTop = chatEl.scrollHeight;
+      return div;
+    }
+
+    async function sendPrompt() {
+      const text = promptEl.value.trim();
+      if (!text || sendBtn.disabled) return;
+      promptEl.value = "";
+      promptEl.style.height = "44px";
+      addMsg("user", text);
+
+      const botDiv = addMsg("bot", "Thinking...");
+      sendBtn.disabled = true;
+      const t0 = performance.now();
+      try {
+        const res = await fetch(`${API_BASE}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "Qwen2.5-0.5B-Instruct",
+            messages: [{ role: "user", content: text }]
+          })
+        });
+        const data = await res.json();
+        const dt = ((performance.now() - t0) / 1000).toFixed(2);
+        if (!res.ok || data.error) {
+          botDiv.textContent = "Error: " + (data.error || res.status);
+        } else {
+          const reply = data.choices?.[0]?.message?.content?.trim() || "(empty)";
+          const toks = data.usage?.completion_tokens ?? "?";
+          const tps = toks && dt > 0 ? (toks / dt).toFixed(1) : "?";
+          botDiv.textContent = reply;
+          const meta = document.createElement("div");
+          meta.className = "meta";
+          meta.textContent = `${toks} tokens in ${dt}s (${tps} tok/s)`;
+          botDiv.appendChild(meta);
+        }
+      } catch (err) {
+        botDiv.textContent = "Connection error: make sure qwen2_chat --serve is running.";
+      } finally {
+        sendBtn.disabled = false;
+        promptEl.focus();
+        chatEl.scrollTop = chatEl.scrollHeight;
+      }
+    }
+
+    sendBtn.addEventListener("click", sendPrompt);
+    clearBtn.addEventListener("click", () => {
+      chatEl.innerHTML = "";
+      if (emptyEl) {
+        emptyEl.style.display = "block";
+        chatEl.appendChild(emptyEl);
+      }
+    });
+    promptEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendPrompt();
+      }
+    });
+    promptEl.addEventListener("input", () => {
+      promptEl.style.height = "44px";
+      promptEl.style.height = Math.min(promptEl.scrollHeight, 160) + "px";
+    });
+
+    checkHealth();
+  </script>
+</body>
+</html>

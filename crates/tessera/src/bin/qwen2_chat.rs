@@ -422,13 +422,87 @@ struct VkLayerWeights {
 
 struct CliArgs {
     backend: String,
+    model_dir: String,
     serve: Option<String>,
+    max_tokens: usize,
     prompt: String,
+}
+
+struct QwenConfig {
+    hidden: usize,
+    num_layers: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    ffn_dim: usize,
+    vocab_size: usize,
+    rms_eps: f32,
+    rope_theta: f32,
+}
+
+impl QwenConfig {
+    fn extract_num(json: &str, key: &str) -> Option<f64> {
+        let pat = format!("\"{}\"", key);
+        let idx = json.find(&pat)?;
+        let rest = &json[idx + pat.len()..];
+        let colon = rest.find(':')?;
+        let val = rest[colon + 1..].trim_start();
+        let end = val
+            .find(|c: char| {
+                !c.is_ascii_digit() && c != '.' && c != '-' && c != 'e' && c != 'E' && c != '+'
+            })
+            .unwrap_or(val.len());
+        val[..end].parse::<f64>().ok()
+    }
+
+    fn from_dir(dir: &Path) -> Self {
+        let mut cfg = Self {
+            hidden: 896,
+            num_layers: 24,
+            num_q_heads: 14,
+            num_kv_heads: 2,
+            head_dim: 64,
+            ffn_dim: 4864,
+            vocab_size: 151936,
+            rms_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+        };
+        if let Ok(text) = std::fs::read_to_string(dir.join("config.json")) {
+            if let Some(v) = Self::extract_num(&text, "hidden_size") {
+                cfg.hidden = v as usize;
+            }
+            if let Some(v) = Self::extract_num(&text, "num_hidden_layers") {
+                cfg.num_layers = v as usize;
+            }
+            if let Some(v) = Self::extract_num(&text, "num_attention_heads") {
+                cfg.num_q_heads = (v as usize).max(1);
+            }
+            if let Some(v) = Self::extract_num(&text, "num_key_value_heads") {
+                cfg.num_kv_heads = (v as usize).max(1);
+            }
+            if let Some(v) = Self::extract_num(&text, "intermediate_size") {
+                cfg.ffn_dim = v as usize;
+            }
+            if let Some(v) = Self::extract_num(&text, "vocab_size") {
+                cfg.vocab_size = v as usize;
+            }
+            if let Some(v) = Self::extract_num(&text, "rms_norm_eps") {
+                cfg.rms_eps = v as f32;
+            }
+            if let Some(v) = Self::extract_num(&text, "rope_theta") {
+                cfg.rope_theta = v as f32;
+            }
+            cfg.head_dim = cfg.hidden / cfg.num_q_heads;
+        }
+        cfg
+    }
 }
 
 fn parse_cli_args() -> CliArgs {
     let mut backend = "cuda".to_string();
+    let mut model_dir = "models/Qwen2.5-0.5B-Instruct".to_string();
     let mut serve: Option<String> = None;
+    let mut max_tokens = 512usize;
     let mut prompt: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -438,6 +512,21 @@ fn parse_cli_args() -> CliArgs {
             }
         } else if let Some(b) = arg.strip_prefix("--backend=") {
             backend = b.to_lowercase();
+        } else if arg == "--model" {
+            if let Some(m) = args.next() {
+                model_dir = m;
+            }
+        } else if let Some(m) = arg.strip_prefix("--model=") {
+            model_dir = m.to_string();
+        } else if arg == "--max-tokens" {
+            if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                max_tokens = n.max(1);
+            }
+        } else if let Some(n) = arg
+            .strip_prefix("--max-tokens=")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            max_tokens = n.max(1);
         } else if arg == "--serve" {
             let next = args.next();
             if let Some(addr) = next {
@@ -460,7 +549,9 @@ fn parse_cli_args() -> CliArgs {
     }
     CliArgs {
         backend,
+        model_dir,
         serve,
+        max_tokens,
         prompt: prompt.unwrap_or_else(|| "What is 2 + 2? Answer briefly.".to_string()),
     }
 }
@@ -554,9 +645,18 @@ where
         }
         let body = String::from_utf8_lossy(&body_bytes);
 
-        let (status, json) = if req_line.starts_with("GET /health") {
+        let (status, content_type, resp_body) = if req_line.starts_with("OPTIONS ") {
+            ("204 No Content", "text/plain", String::new())
+        } else if req_line.starts_with("GET / ") || req_line.starts_with("GET /index.html ") {
             (
                 "200 OK",
+                "text/html; charset=utf-8",
+                include_str!("../../../../examples/chat_ui.html").to_string(),
+            )
+        } else if req_line.starts_with("GET /health") {
+            (
+                "200 OK",
+                "application/json",
                 format!(
                     "{{\"status\":\"ok\",\"backend\":\"{}\",\"model\":\"Qwen2.5-0.5B-Instruct\"}}",
                     backend
@@ -567,33 +667,37 @@ where
                 .or_else(|| extract_last_json_string(&body, "prompt"))
                 .unwrap_or_else(|| "Hello".to_string());
             match infer_fn(&prompt) {
-                Ok((reply, p_toks, c_toks)) => (
-                    "200 OK",
-                    format!(
-                        "{{\"id\":\"chatcmpl-tessera\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-0.5B-Instruct\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                        json_escape(&reply),
-                        p_toks,
-                        c_toks,
-                        p_toks + c_toks
+                    Ok((reply, p_toks, c_toks)) => (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            "{{\"id\":\"chatcmpl-tessera\",\"object\":\"chat.completion\",\"model\":\"Qwen2.5-0.5B-Instruct\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+                            json_escape(&reply),
+                            p_toks,
+                            c_toks,
+                            p_toks + c_toks
+                        ),
                     ),
-                ),
-                Err(e) => (
-                    "500 Internal Server Error",
-                    format!("{{\"error\":\"{}\"}}", json_escape(&e)),
-                ),
-            }
+                    Err(e) => (
+                        "500 Internal Server Error",
+                        "application/json",
+                        format!("{{\"error\":\"{}\"}}", json_escape(&e)),
+                    ),
+                }
         } else {
             (
                 "404 Not Found",
-                "{\"error\":\"Use GET /health or POST /v1/chat/completions\"}".to_string(),
+                "application/json",
+                "{\"error\":\"Use GET /, GET /health, or POST /v1/chat/completions\"}".to_string(),
             )
         };
 
         let resp = format!(
-            "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             status,
-            json.len(),
-            json
+            content_type,
+            resp_body.len(),
+            resp_body
         );
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
@@ -662,6 +766,7 @@ fn run_vulkan(
     st: &SafetensorsFile,
     embed_bf16: &[u16],
     prompt_arg: &str,
+    max_tokens: usize,
     t_load: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let vk = VulkanContext::init()?;
@@ -946,7 +1051,7 @@ fn run_vulkan(
 
     let t_gen = Instant::now();
     let mut gen_tokens = 0usize;
-    let max_new = 32usize;
+    let max_new = max_tokens;
     while gen_tokens < max_new && next_tok != eos_id && next_tok != eos2_id {
         let piece = tok.decode_token(next_tok);
         print!("{}", piece);
@@ -969,12 +1074,15 @@ fn run_vulkan(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model_dir = Path::new("models/Qwen2.5-0.5B-Instruct");
     let cli = parse_cli_args();
+    let model_dir = Path::new(&cli.model_dir);
+    let qcfg = QwenConfig::from_dir(model_dir);
 
     println!(
-        "Loading Qwen2.5-0.5B-Instruct from {} (backend={})...",
+        "Loading Qwen2.5 from {} (hidden={}, layers={}, backend={})...",
         model_dir.display(),
+        qcfg.hidden,
+        qcfg.num_layers,
         cli.backend
     );
     let t_load = Instant::now();
@@ -983,7 +1091,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let embed_bf16 = st.tensor_bf16_bits("model.embed_tokens.weight")?;
 
     if cli.backend == "vulkan" {
-        return run_vulkan(&tok, &st, &embed_bf16, &cli.prompt, t_load);
+        return run_vulkan(&tok, &st, &embed_bf16, &cli.prompt, cli.max_tokens, t_load);
     }
 
     let gpu = GpuContext::init()?;
@@ -991,16 +1099,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cache = KernelCache::new();
     let stream = gpu.create_stream(true)?;
 
-    let hidden = 896usize;
-    let num_layers = 24usize;
-    let num_q_heads = 14usize;
-    let num_kv_heads = 2usize;
-    let head_dim = 64usize;
-    let kv_dim = num_kv_heads * head_dim; // 128
-    let ffn_dim = 4864usize;
-    let vocab_size = 151936usize;
-    let rms_eps = 1e-6f32;
-    let rope_theta = 1_000_000.0f32;
+    let hidden = qcfg.hidden;
+    let num_layers = qcfg.num_layers;
+    let num_q_heads = qcfg.num_q_heads;
+    let num_kv_heads = qcfg.num_kv_heads;
+    let head_dim = qcfg.head_dim;
+    let kv_dim = num_kv_heads * head_dim;
+    let ffn_dim = qcfg.ffn_dim;
+    let vocab_size = qcfg.vocab_size;
+    let rms_eps = qcfg.rms_eps;
+    let rope_theta = qcfg.rope_theta;
 
     let d_embed_w = gpu.alloc(embed_bf16.len() * 2)?;
     d_embed_w.upload(&embed_bf16)?;
@@ -1041,7 +1149,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     println!(
-        "Loaded 24 layers + 151,936 vocab onto {} in {:.2?}",
+        "Loaded {} layers + {} vocab onto {} in {:.2?}",
+        num_layers,
+        vocab_size,
         gpu.device_name,
         t_load.elapsed()
     );
@@ -1049,7 +1159,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ptx_gen = PtxGenerator::new(sm);
     let k_rms = cache.get_or_compile(
         &gpu,
-        KernelCacheKey::new("rmsnorm", "f32", "896_1e-6", sm),
+        KernelCacheKey::new(
+            "rmsnorm",
+            "f32",
+            format!("{}_{:x}", hidden, rms_eps.to_bits()),
+            sm,
+        ),
         "qwen_rms",
         || {
             ptx_gen.emit_rmsnorm(
@@ -1082,7 +1197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let k_swiglu = cache.get_or_compile(
         &gpu,
-        KernelCacheKey::new("swiglu", "f32", "4864", sm),
+        KernelCacheKey::new("swiglu", "f32", format!("{}", ffn_dim), sm),
         "qwen_swiglu",
         || {
             ptx_gen.emit_swiglu(
@@ -1095,7 +1210,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let k_rope = cache.get_or_compile(
         &gpu,
-        KernelCacheKey::new("rope_neox", "f32", "1e6", sm),
+        KernelCacheKey::new(
+            "rope_neox",
+            "f32",
+            format!("{:x}", rope_theta.to_bits()),
+            sm,
+        ),
         "qwen_rope",
         || ptx_gen.emit_rope_neox("qwen_rope", rope_theta),
     )?;
@@ -1449,7 +1569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut reply = String::new();
             let mut gen_tokens = 0usize;
-            let max_new = 128usize;
+            let max_new = cli.max_tokens;
             while gen_tokens < max_new && next_tok != eos_id && next_tok != eos2_id {
                 reply.push_str(&tok.decode_token(next_tok));
                 gen_tokens += 1;
@@ -1477,7 +1597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let t_gen = Instant::now();
     let mut gen_tokens = 0usize;
-    let max_new = 32usize;
+    let max_new = cli.max_tokens;
     while gen_tokens < max_new && next_tok != eos_id && next_tok != eos2_id {
         let piece = tok.decode_token(next_tok);
         print!("{}", piece);
