@@ -647,12 +647,6 @@ where
 
         let (status, content_type, resp_body) = if req_line.starts_with("OPTIONS ") {
             ("204 No Content", "text/plain", String::new())
-        } else if req_line.starts_with("GET / ") || req_line.starts_with("GET /index.html ") {
-            (
-                "200 OK",
-                "text/html; charset=utf-8",
-                include_str!("../../../../examples/chat_ui.html").to_string(),
-            )
         } else if req_line.starts_with("GET /health") {
             (
                 "200 OK",
