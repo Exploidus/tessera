@@ -1001,15 +1001,25 @@ fn matmul_ptr(
                         prof.config.block_n as u32,
                         prof.config.block_k >= 32,
                     )
-                } else if m >= 2048 && n >= 2048 {
-                    (128, 128, false)
                 } else {
-                    (64, 64, false)
+                    let sched = rt
+                        .autotuner
+                        .select_analytical(&rt.gpu, m as usize, n as usize, k as usize, true);
+                    (
+                        sched.config.block_m as u32,
+                        sched.config.block_n as u32,
+                        sched.config.block_k >= 32,
+                    )
                 }
-            } else if m >= 2048 && n >= 2048 {
-                (128, 128, false)
             } else {
-                (64, 64, false)
+                let sched = rt
+                    .autotuner
+                    .select_analytical(&rt.gpu, m as usize, n as usize, k as usize, true);
+                (
+                    sched.config.block_m as u32,
+                    sched.config.block_n as u32,
+                    sched.config.block_k >= 32,
+                )
             };
             let (bm, bn, threads, kname, tile_tag): (u32, u32, u32, &'static str, &'static str) =
                 match (req_m, req_n, use_bk32) {
@@ -1517,6 +1527,64 @@ fn rope_neox_ptr(
     launch_ptr_kernel(&rt.gpu, &kernel, grid, block, &mut args, stream_ptr)
 }
 
+#[pyfunction]
+#[pyo3(signature = (x_ptr, bias_ptr, res_ptr, out_ptr, m, n, activation=None, stream_ptr=None))]
+fn epilogue_bias_act_res_ptr(
+    _py: Python<'_>,
+    mut x_ptr: u64,
+    mut bias_ptr: u64,
+    mut res_ptr: u64,
+    mut out_ptr: u64,
+    mut m: u32,
+    mut n: u32,
+    activation: Option<&str>,
+    stream_ptr: Option<u64>,
+) -> PyResult<()> {
+    if x_ptr == 0 || out_ptr == 0 {
+        return Err(PyRuntimeError::new_err(
+            "Null CUDA pointer passed to epilogue_bias_act_res_ptr",
+        ));
+    }
+    let total = m.saturating_mul(n);
+    if total == 0 {
+        return Ok(());
+    }
+    let act = parse_activation(activation)?;
+    let has_bias = bias_ptr != 0;
+    let has_res = res_ptr != 0;
+    let rt = get_runtime()?;
+    let target_sm = rt.gpu.ptx_target_sm();
+    let kernel_name = "tessera_epilogue_bias_act_res_ptr";
+    let key = KernelCacheKey::new(
+        "epilogue_bias_act_res",
+        "f32",
+        format!("{:?}_b{}_r{}", act, has_bias as u8, has_res as u8),
+        target_sm,
+    );
+    let kernel = rt
+        .cache
+        .get_or_compile(&rt.gpu, key, kernel_name, || {
+            PtxGenerator::new(target_sm).emit_epilogue_bias_act_res(
+                kernel_name,
+                act,
+                has_bias,
+                has_res,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    let grid = ((total + 255) / 256, 1u32, 1u32);
+    let block = (256u32, 1u32, 1u32);
+    let mut args: [*mut c_void; 6] = [
+        &mut x_ptr as *mut _ as *mut c_void,
+        &mut bias_ptr as *mut _ as *mut c_void,
+        &mut res_ptr as *mut _ as *mut c_void,
+        &mut out_ptr as *mut _ as *mut c_void,
+        &mut m as *mut _ as *mut c_void,
+        &mut n as *mut _ as *mut c_void,
+    ];
+    launch_ptr_kernel(&rt.gpu, &kernel, grid, block, &mut args, stream_ptr)
+}
+
 #[pyclass]
 struct CudaGraph {
     exec: Option<tessera_runtime::CudaGraphExec>,
@@ -1577,6 +1645,7 @@ fn tessera(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rmsnorm, m)?)?;
     m.add_function(wrap_pyfunction!(rmsnorm_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(residual_rmsnorm_ptr, m)?)?;
+    m.add_function(wrap_pyfunction!(epilogue_bias_act_res_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(rope_neox_ptr, m)?)?;
     m.add_function(wrap_pyfunction!(swiglu, m)?)?;
     m.add_function(wrap_pyfunction!(swiglu_ptr, m)?)?;

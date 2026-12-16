@@ -371,6 +371,32 @@ class TesseraCudaGraph:
         self._graph.launch(int(s.cuda_stream))
 
 
+def tessera_fused_epilogue(x, bias=None, residual=None, activation: Optional[str] = None, out=None):
+    """Fused FP32 epilogue: `out = act(x + bias) + residual`."""
+    import torch
+
+    x_c = x.contiguous().float()
+    orig_shape = x_c.shape
+    n = orig_shape[-1]
+    m = x_c.numel() // n
+    b_c = bias.contiguous().float() if bias is not None else None
+    r_c = residual.contiguous().float() if residual is not None else None
+    result = out if out is not None else torch.empty_like(x_c)
+    ts.epilogue_bias_act_res_ptr(
+        extract_cuda_ptr(x_c),
+        extract_cuda_ptr(b_c) if b_c is not None else 0,
+        extract_cuda_ptr(r_c) if r_c is not None else 0,
+        extract_cuda_ptr(result),
+        int(m),
+        int(n),
+        activation=activation,
+        stream_ptr=_current_cuda_stream_ptr(x_c),
+    )
+    if out is None and x.dtype != torch.float32:
+        return result.view(orig_shape).to(x.dtype)
+    return result.view(orig_shape)
+
+
 class TesseraW4A16Linear:
     """Drop-in replacement for `torch.nn.Linear` using packed INT4 weights + FP16 activations."""
 
