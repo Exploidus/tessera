@@ -3,9 +3,6 @@ name: Build Python Wheels
 on:
   release:
     types: [ published ]
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -57,7 +54,7 @@ jobs:
 
   publish-pypi:
     name: Publish Wheels to PyPI
-    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'release'
     needs: build-wheels
     runs-on: ubuntu-latest
     environment:
