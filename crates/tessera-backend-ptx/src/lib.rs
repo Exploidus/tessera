@@ -1,3 +1,4 @@
+pub mod analyze;
 pub mod lint;
 pub mod validate;
 
@@ -19,6 +20,11 @@ impl PtxGenerator {
 
     pub fn target_sm(&self) -> u32 {
         self.target_sm
+    }
+
+    /// Runs static register-pressure, SM occupancy, and bank-conflict analysis on emitted PTX.
+    pub fn analyze(&self, ptx: &str) -> analyze::PtxAnalysis {
+        analyze::analyze_ptx(ptx, self.target_sm)
     }
 
     /// Lowers a module to PTX. Panics with a descriptive message if the module
@@ -3776,6 +3782,70 @@ impl PtxGenerator {
         ptx.push_str("    add.u32 %r6, %r6, 128;\n");
         ptx.push_str("    bra $rope_loop;\n");
         ptx.push_str("$rope_done:\n");
+        ptx.push_str("    ret;\n");
+        ptx.push_str("}\n");
+        ptx
+    }
+
+    /// Fused epilogue kernel: `out[r, c] = act(x[r, c] + bias[c]) + residual[r, c]`.
+    /// Grid: `(ceil_div(m * n, 256), 1, 1)`, Block: `(256, 1, 1)`.
+    pub fn emit_epilogue_bias_act_res(
+        &self,
+        kernel_name: &str,
+        activation: Activation,
+        has_bias: bool,
+        has_residual: bool,
+    ) -> String {
+        let mut ptx = String::with_capacity(2048);
+        ptx.push_str(".version 8.0\n");
+        ptx.push_str(&format!(".target sm_{}\n", self.target_sm));
+        ptx.push_str(".address_size 64\n\n");
+        ptx.push_str(&format!(".visible .entry {}(\n", kernel_name));
+        ptx.push_str("    .param .u64 param_x,\n");
+        ptx.push_str("    .param .u64 param_bias,\n");
+        ptx.push_str("    .param .u64 param_res,\n");
+        ptx.push_str("    .param .u64 param_out,\n");
+        ptx.push_str("    .param .u32 param_m,\n");
+        ptx.push_str("    .param .u32 param_n\n");
+        ptx.push_str(")\n");
+        ptx.push_str(".maxntid 256, 1, 1\n");
+        ptx.push_str("{\n");
+        ptx.push_str("    .reg .pred %p<2>;\n");
+        ptx.push_str("    .reg .b32 %r<8>;\n");
+        ptx.push_str("    .reg .b64 %rd<10>;\n");
+        ptx.push_str("    .reg .f32 %f<5>;\n");
+        ptx.push_str("    .reg .f32 %act_t;\n\n");
+        ptx.push_str("    ld.param.u64 %rd1, [param_x];\n");
+        ptx.push_str("    ld.param.u64 %rd2, [param_bias];\n");
+        ptx.push_str("    ld.param.u64 %rd3, [param_res];\n");
+        ptx.push_str("    ld.param.u64 %rd4, [param_out];\n");
+        ptx.push_str("    ld.param.u32 %r1,  [param_m];\n");
+        ptx.push_str("    ld.param.u32 %r2,  [param_n];\n");
+        ptx.push_str("    mul.lo.u32 %r3, %r1, %r2;\n");
+        ptx.push_str("    mov.u32 %r4, %ctaid.x;\n");
+        ptx.push_str("    mov.u32 %r5, %tid.x;\n");
+        ptx.push_str("    mad.lo.u32 %r6, %r4, 256, %r5;\n");
+        ptx.push_str("    setp.ge.u32 %p1, %r6, %r3;\n");
+        ptx.push_str("    @%p1 bra $ep_done;\n");
+        ptx.push_str("    mul.wide.u32 %rd5, %r6, 4;\n");
+        ptx.push_str("    add.u64 %rd6, %rd1, %rd5;\n");
+        ptx.push_str("    ld.global.f32 %f0, [%rd6];\n");
+        if has_bias {
+            ptx.push_str("    rem.u32 %r7, %r6, %r2;\n");
+            ptx.push_str("    mul.wide.u32 %rd7, %r7, 4;\n");
+            ptx.push_str("    add.u64 %rd7, %rd2, %rd7;\n");
+            ptx.push_str("    ld.global.f32 %f1, [%rd7];\n");
+            ptx.push_str("    add.f32 %f0, %f0, %f1;\n");
+        }
+        Self::emit_activation(&mut ptx, &["%f0".to_string()], "%act_t", activation);
+        if has_residual {
+            ptx.push_str("    add.u64 %rd8, %rd3, %rd5;\n");
+            ptx.push_str("    ld.global.f32 %f2, [%rd8];\n");
+            ptx.push_str("    add.f32 %f0, %f0, %f2;\n");
+        }
+        ptx.push_str("    add.u64 %rd9, %rd4, %rd5;\n");
+        ptx.push_str("    st.global.f32 [%rd9], %f0;\n");
+        ptx.push_str("$ep_done:\n");
         ptx.push_str("    ret;\n");
         ptx.push_str("}\n");
         ptx

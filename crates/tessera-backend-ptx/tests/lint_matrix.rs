@@ -338,3 +338,32 @@ fn bk32_and_splitk_reject_tiles_they_do_not_implement() {
         .try_emit_multiwarp_gemm_bk32("k", &tc(64, 64, DType::F16))
         .is_err());
 }
+
+#[test]
+fn ptx_analyzer_reports_occupancy_swizzle_and_fused_epilogue_lint() {
+    let g = PtxGenerator::new(86);
+    let cfg = GemmConfig {
+        use_tensor_cores: true,
+        block_m: 64,
+        block_n: 64,
+        block_k: 32,
+        a_dtype: DType::F16,
+        b_dtype: DType::F16,
+        ..GemmConfig::default()
+    };
+    let (ptx, _) = g.try_emit_multiwarp_gemm_bk32("k_64", &cfg).unwrap();
+    let report = g.analyze(&ptx);
+    assert!(report.has_swizzle);
+    assert!(!report.bank_conflict_risk);
+    assert!(!report.spill_risk);
+    assert_eq!(report.shared_bytes, 24576);
+    assert!(report.est_blocks_per_sm >= 2);
+    assert!(report.est_occupancy_pct > 15.0);
+
+    let ep_ptx = g.emit_epilogue_bias_act_res("k_ep", Activation::Swish, true, true);
+    assert!(
+        lint::errors(&ep_ptx).is_empty(),
+        "epilogue lint errors: {:?}",
+        lint::errors(&ep_ptx)
+    );
+}

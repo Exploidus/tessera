@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use tessera_backend_ptx::PtxGenerator;
+use tessera_ir::cost_model::{CostModel, GemmSchedule, GpuTargetSpec};
 use tessera_ir::{Activation, DType, GemmConfig};
 
 use crate::GpuContext;
@@ -34,6 +35,19 @@ impl Default for Autotuner {
 }
 
 impl Autotuner {
+    /// Zero-launch analytical schedule selection using [`CostModel`].
+    pub fn select_analytical(
+        &self,
+        gpu: &GpuContext,
+        m: usize,
+        n: usize,
+        k: usize,
+        use_tensor_cores: bool,
+    ) -> GemmSchedule {
+        let spec = GpuTargetSpec::from_sm(gpu.ptx_target_sm(), None);
+        CostModel::select_best_gemm(&spec, m, n, k, use_tensor_cores)
+    }
+
     pub fn find_optimal(
         &self,
         gpu: &GpuContext,
@@ -237,10 +251,16 @@ impl Autotuner {
         n: usize,
         k: usize,
         key: (usize, usize, usize),
-        candidates: Vec<GemmConfig>,
+        mut candidates: Vec<GemmConfig>,
     ) -> Result<TunedProfile, String> {
         let mut best_profile = None;
         let ptx_gen = PtxGenerator::new(gpu.ptx_target_sm());
+        let spec = GpuTargetSpec::from_sm(gpu.ptx_target_sm(), None);
+        candidates.sort_by(|a, b| {
+            let sa = CostModel::score_gemm(&spec, a, m, n, k, 1).map_or(0.0, |s| s.score);
+            let sb = CostModel::score_gemm(&spec, b, m, n, k, 1).map_or(0.0, |s| s.score);
+            sb.total_cmp(&sa)
+        });
 
         for (idx, cfg) in candidates.into_iter().enumerate() {
             if cfg.use_tensor_cores
