@@ -13,5 +13,4 @@ license = { text = "MIT OR Apache-2.0" }
 [tool.maturin]
 manifest-path = "crates/tessera-py/Cargo.toml"
 bindings = "pyo3"
-python-source = "python"
 module-name = "tessera"
