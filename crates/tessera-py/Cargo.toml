@@ -13,9 +13,9 @@ crate-type = ["cdylib"]
 test = false
 
 [dependencies]
-tessera-ir = { path = "../tessera-ir", version = "0.4.1" }
-tessera-backend-ptx = { path = "../tessera-backend-ptx", version = "0.4.1" }
-tessera-backend-spirv = { path = "../tessera-backend-spirv", version = "0.4.1" }
-tessera-backend-metal = { path = "../tessera-backend-metal", version = "0.4.1" }
-tessera-runtime = { path = "../tessera-runtime", version = "0.4.1" }
+tessera-ir = { path = "../tessera-ir", version = "0.4.2" }
+tessera-backend-ptx = { path = "../tessera-backend-ptx", version = "0.4.2" }
+tessera-backend-spirv = { path = "../tessera-backend-spirv", version = "0.4.2" }
+tessera-backend-metal = { path = "../tessera-backend-metal", version = "0.4.2" }
+tessera-runtime = { path = "../tessera-runtime", version = "0.4.2" }
 pyo3 = { version = "0.23", features = ["extension-module"] }

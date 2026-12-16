@@ -4,11 +4,11 @@ build-backend = "maturin"
 
 [project]
 name = "tessera-torch"
-version = "0.4.1"
+version = "0.4.2"
 description = "Zero-dependency Rust/PTX/Vulkan/Metal GPU kernel engine and PyTorch optimizer"
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT OR Apache-2.0" }
+license = { text = "AGPL-3.0-or-later" }
 
 [tool.maturin]
 manifest-path = "crates/tessera-py/Cargo.toml"
